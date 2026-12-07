@@ -6,8 +6,7 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-VALID_RISK_LEVELS = {"Low", "Medium", "High", "Critical"}
-VALID_VERDICTS = {"Pass", "Needs Manual Review", "High Fraud Risk"}
+VALID_PRIORITIES = {"Low", "Medium", "High", "Critical"}
 
 
 def is_gemini_configured() -> bool:
@@ -30,7 +29,16 @@ def _parse_date(value: str | None) -> datetime | None:
         return None
 
 
-def _derive_risk_level(score: int) -> str:
+def _strip_json_fence(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+    return text
+
+
+def _priority_from_score(score: int) -> str:
     if score >= 75:
         return "Critical"
     if score >= 50:
@@ -40,415 +48,453 @@ def _derive_risk_level(score: int) -> str:
     return "Low"
 
 
-def _derive_verdict(score: int) -> str:
-    if score >= 60:
-        return "High Fraud Risk"
-    if score >= 30:
-        return "Needs Manual Review"
-    return "Pass"
-
-
-def _normalize_result(raw: dict[str, Any], source: str) -> dict[str, Any]:
-    try:
-        score = int(round(float(raw.get("risk_score", 35))))
-    except (TypeError, ValueError):
-        score = 35
-    score = max(0, min(100, score))
-
-    risk_level = str(raw.get("risk_level", "")).strip()
-    if risk_level not in VALID_RISK_LEVELS:
-        risk_level = _derive_risk_level(score)
-
-    verdict = str(raw.get("verification_verdict", "")).strip()
-    if verdict not in VALID_VERDICTS:
-        verdict = _derive_verdict(score)
-
-    factors = []
-    for item in raw.get("risk_factors") or []:
-        if isinstance(item, dict):
-            factors.append(
-                {
-                    "factor": str(item.get("factor", "Risk Indicator")).strip(),
-                    "severity": str(item.get("severity", "Medium")).strip(),
-                    "detail": str(item.get("detail", "")).strip(),
-                }
-            )
-
-    checks = []
-    for item in raw.get("verification_checks") or []:
-        if isinstance(item, dict):
-            checks.append(
-                {
-                    "check_name": str(item.get("check_name", "Verification Check")).strip(),
-                    "status": str(item.get("status", "warning")).strip().lower(),
-                    "notes": str(item.get("notes", "")).strip(),
-                }
-            )
-
-    return {
-        "risk_score": score,
-        "risk_level": risk_level,
-        "verification_verdict": verdict,
-        "ai_summary": str(raw.get("ai_summary", "Analysis completed.")).strip(),
-        "risk_factors": factors,
-        "verification_checks": checks,
-        "recommended_action": str(
-            raw.get("recommended_action", "Review claim evidence and verify policy coverage.")
-        ).strip(),
-        "analysis_source": source,
-    }
-
-
-def _build_gemini_prompt(claim: dict[str, Any]) -> str:
-    claim_payload = {
-        "claim_number": claim.get("claim_number"),
-        "policy_number": claim.get("policy_number"),
-        "claim_type": claim.get("claim_type"),
-        "incident_date": claim.get("incident_date"),
-        "reported_date": claim.get("reported_date"),
-        "incident_location": claim.get("incident_location"),
-        "claimed_amount": claim.get("claimed_amount"),
-        "policy_coverage_limit": claim.get("policy_coverage_limit"),
-        "policy_start_date": claim.get("policy_start_date"),
-        "prior_claims_count": claim.get("prior_claims_count"),
-        "incident_description": claim.get("incident_description"),
-        "supporting_evidence": claim.get("supporting_evidence"),
-        "document_filename": claim.get("document_filename"),
-        "document_content": (claim.get("document_content") or "")[:6000],
-    }
-
-    return f"""
-You are ClaimSense AI, an expert insurance claims verification and fraud risk analyst.
-Evaluate the following insurance claim objectively based ONLY on the provided fields. Do not invent facts that are not in the record; if information is missing, note it as missing evidence.
-
-Return a strict JSON object with this exact schema:
-{{
-  "risk_score": <integer 0-100 where 0 is minimal risk and 100 is extreme fraud/anomaly risk>,
-  "risk_level": <"Low" | "Medium" | "High" | "Critical">,
-  "verification_verdict": <"Pass" | "Needs Manual Review" | "High Fraud Risk">,
-  "ai_summary": <2-4 sentence executive verification and risk assessment>,
-  "risk_factors": [
-    {{
-      "factor": <short title>,
-      "severity": <"Low" | "Medium" | "High" | "Critical">,
-      "detail": <concise factual explanation citing values from the claim>
-    }}
-  ],
-  "verification_checks": [
-    {{
-      "check_name": <e.g. "Policy Coverage & Timing", "Amount vs. Limit Ratio", "Narrative Consistency", "Supporting Evidence Completeness", "Prior Claims History">,
-      "status": <"passed" | "warning" | "failed">,
-      "notes": <concise factual check result>
-    }}
-  ],
-  "recommended_action": <clear operational next step for the claims adjuster>
-}}
-
-Claim Record:
-{json.dumps(claim_payload, indent=2)}
-""".strip()
-
-
-def analyze_with_rules(claim: dict[str, Any], fallback_reason: str) -> dict[str, Any]:
-    """Deterministic verification & risk scoring used when Gemini API is unavailable."""
-    score = 12
-    risk_factors: list[dict[str, str]] = []
-    checks: list[dict[str, str]] = []
-
-    claimed_amount = float(claim.get("claimed_amount") or 0)
-    coverage_limit = claim.get("policy_coverage_limit")
-    prior_claims = int(claim.get("prior_claims_count") or 0)
-    description = (claim.get("incident_description") or "").strip()
-    evidence = (claim.get("supporting_evidence") or "").strip()
-    doc_content = (claim.get("document_content") or "").strip()
-
-    incident_dt = _parse_date(claim.get("incident_date"))
-    reported_dt = _parse_date(claim.get("reported_date"))
-    policy_start_dt = _parse_date(claim.get("policy_start_date"))
-
-    # 1. Coverage limit ratio
-    if coverage_limit and float(coverage_limit) > 0:
-        ratio = claimed_amount / float(coverage_limit)
-        if ratio > 1.0:
-            score += 28
-            risk_factors.append(
-                {
-                    "factor": "Claim Exceeds Policy Limit",
-                    "severity": "Critical",
-                    "detail": f"Claimed ${claimed_amount:,.2f} exceeds policy limit of ${float(coverage_limit):,.2f} ({ratio:.0%}).",
-                }
-            )
-            checks.append(
-                {
-                    "check_name": "Coverage Limit Alignment",
-                    "status": "failed",
-                    "notes": f"Requested payout exceeds limit by ${claimed_amount - float(coverage_limit):,.2f}.",
-                }
-            )
-        elif ratio >= 0.85:
-            score += 14
-            risk_factors.append(
-                {
-                    "factor": "Near-Limit Claim Ratio",
-                    "severity": "Medium",
-                    "detail": f"Claimed amount is {ratio:.0%} of the ${float(coverage_limit):,.2f} coverage cap.",
-                }
-            )
-            checks.append(
-                {
-                    "check_name": "Coverage Limit Alignment",
-                    "status": "warning",
-                    "notes": f"Claim utilizes {ratio:.0%} of total policy limit.",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "check_name": "Coverage Limit Alignment",
-                    "status": "passed",
-                    "notes": f"Claim represents {ratio:.0%} of available coverage limit.",
-                }
-            )
-    else:
-        score += 6
-        checks.append(
-            {
-                "check_name": "Coverage Limit Alignment",
-                "status": "warning",
-                "notes": "Policy coverage limit was not provided for verification.",
-            }
-        )
-
-    # 2. Policy timing & reporting delay
-    if policy_start_dt and incident_dt:
-        days_since_start = (incident_dt - policy_start_dt).days
-        if days_since_start < 0:
-            score += 35
-            risk_factors.append(
-                {
-                    "factor": "Incident Before Policy Effective Date",
-                    "severity": "Critical",
-                    "detail": f"Incident date ({claim.get('incident_date')}) precedes policy start ({claim.get('policy_start_date')}).",
-                }
-            )
-            checks.append(
-                {
-                    "check_name": "Policy Effective Window",
-                    "status": "failed",
-                    "notes": "Incident occurred prior to policy inception.",
-                }
-            )
-        elif days_since_start <= 30:
-            score += 18
-            risk_factors.append(
-                {
-                    "factor": "Early Policy Claim",
-                    "severity": "High",
-                    "detail": f"Incident occurred only {days_since_start} day(s) after policy inception.",
-                }
-            )
-            checks.append(
-                {
-                    "check_name": "Policy Effective Window",
-                    "status": "warning",
-                    "notes": f"Claim filed {days_since_start} days after policy start.",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "check_name": "Policy Effective Window",
-                    "status": "passed",
-                    "notes": f"Policy active for {days_since_start} days prior to incident.",
-                }
-            )
-
-    if incident_dt and reported_dt:
-        report_delay = (reported_dt - incident_dt).days
-        if report_delay < 0:
-            score += 25
-            risk_factors.append(
-                {
-                    "factor": "Invalid Reporting Timeline",
-                    "severity": "High",
-                    "detail": "Reported date is earlier than the incident date.",
-                }
-            )
-            checks.append(
-                {
-                    "check_name": "Reporting Timeliness",
-                    "status": "failed",
-                    "notes": "Reported date precedes incident date.",
-                }
-            )
-        elif report_delay > 30:
-            score += 15
-            risk_factors.append(
-                {
-                    "factor": "Delayed Incident Reporting",
-                    "severity": "Medium",
-                    "detail": f"Claim was reported {report_delay} days after the incident.",
-                }
-            )
-            checks.append(
-                {
-                    "check_name": "Reporting Timeliness",
-                    "status": "warning",
-                    "notes": f"Reported {report_delay} days post-incident (>30 day threshold).",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "check_name": "Reporting Timeliness",
-                    "status": "passed",
-                    "notes": f"Reported within {report_delay} day(s) of incident.",
-                }
-            )
-
-    # 3. Prior claims frequency
-    if prior_claims >= 3:
-        score += 20
-        risk_factors.append(
-            {
-                "factor": "Elevated Prior Claims Frequency",
-                "severity": "High",
-                "detail": f"Claimant has {prior_claims} prior claims on record.",
-            }
-        )
-        checks.append(
-            {
-                "check_name": "Prior Claims History",
-                "status": "failed",
-                "notes": f"{prior_claims} prior claims exceed standard frequency threshold.",
-            }
-        )
-    elif prior_claims >= 1:
-        score += 7
-        checks.append(
-            {
-                "check_name": "Prior Claims History",
-                "status": "warning",
-                "notes": f"{prior_claims} prior claim(s) recorded.",
-            }
-        )
-    else:
-        checks.append(
-            {
-                "check_name": "Prior Claims History",
-                "status": "passed",
-                "notes": "No prior claims reported.",
-            }
-        )
-
-    # 4. Supporting evidence & narrative completeness
-    if not evidence and not doc_content:
-        score += 16
-        risk_factors.append(
-            {
-                "factor": "Missing Supporting Documentation",
-                "severity": "Medium",
-                "detail": "No supporting evidence summary or attached document text was provided.",
-            }
-        )
-        checks.append(
-            {
-                "check_name": "Evidence Completeness",
-                "status": "failed",
-                "notes": "No receipts, reports, or attachments included.",
-            }
-        )
-    else:
-        checks.append(
-            {
-                "check_name": "Evidence Completeness",
-                "status": "passed",
-                "notes": "Supporting evidence or document record supplied.",
-            }
-        )
-
-    if len(description) < 40:
-        score += 10
-        risk_factors.append(
-            {
-                "factor": "Sparse Incident Narrative",
-                "severity": "Low",
-                "detail": "Incident description is brief and lacks detailed factual context.",
-            }
-        )
-        checks.append(
-            {
-                "check_name": "Narrative Detail",
-                "status": "warning",
-                "notes": "Incident description is under 40 characters.",
-            }
-        )
-    else:
-        checks.append(
-            {
-                "check_name": "Narrative Detail",
-                "status": "passed",
-                "notes": "Incident narrative contains sufficient detail for review.",
-            }
-        )
-
-    score = max(0, min(100, score))
-    risk_level = _derive_risk_level(score)
-    verdict = _derive_verdict(score)
-
-    if verdict == "High Fraud Risk":
-        action = "Escalate to Special Investigations Unit (SIU) and freeze payout pending document authentication."
-    elif verdict == "Needs Manual Review":
-        action = "Assign to senior claims adjuster to request missing corroborating documents and verify timeline."
-    else:
-        action = "Proceed with standard settlement verification and disbursement approval."
-
-    summary = (
-        f"Rule-based verification scored claim {claim.get('claim_number')} at {score}/100 ({risk_level} risk). "
-        f"Verdict: {verdict}. ({fallback_reason})"
-    )
-
-    return {
-        "risk_score": score,
-        "risk_level": risk_level,
-        "verification_verdict": verdict,
-        "ai_summary": summary,
-        "risk_factors": risk_factors,
-        "verification_checks": checks,
-        "recommended_action": action,
-        "analysis_source": "rule-engine-fallback",
-    }
-
-
-def analyze_claim(claim: dict[str, Any]) -> dict[str, Any]:
-    """Analyze a claim using Google Gemini AI, falling back to deterministic rules if unconfigured."""
+def extract_document_fields(
+    file_bytes: bytes, mime_type: str, file_name: str
+) -> dict[str, Any]:
+    """Extract raw text and structured fields from PDF/JPG/PNG using Gemini if configured."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return analyze_with_rules(
-            claim,
-            "GEMINI_API_KEY is not set in backend/.env; used deterministic rule engine.",
-        )
+        return {
+            "processing_status": "manual_review",
+            "raw_text": "",
+            "extracted_json": {
+                "document_category": "unclassified",
+                "file_name": file_name,
+                "note": "GEMINI_API_KEY not configured; edit extracted fields manually.",
+            },
+        }
+
+    prompt = """
+Extract structured insurance claim document details from the attached file.
+Return a strict JSON object with:
+{
+  "raw_text": <transcribed text or key content from the document>,
+  "extracted": {
+    "document_category": <"repair_invoice" | "police_report" | "medical_bill" | "damage_photo" | "policy_document" | "other">,
+    "invoice_number": <string or null>,
+    "invoice_amount": <number or null>,
+    "repair_center": <string or null>,
+    "vehicle_registration": <string or null>,
+    "incident_date": <YYYY-MM-DD or null>,
+    "summary": <1-2 sentence summary of what the document shows>
+  }
+}
+Only extract facts visibly present in the document.
+""".strip()
 
     try:
         client = genai.Client(api_key=api_key)
-        prompt = _build_gemini_prompt(claim)
         response = client.models.generate_content(
             model="gemini-2.5-flash",
-            contents=prompt,
+            contents=[
+                types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+                prompt,
+            ],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                temperature=0.2,
+                temperature=0.1,
             ),
         )
-        raw_text = (response.text or "").strip()
-        if raw_text.startswith("```"):
-            raw_text = raw_text.strip("`")
-            if raw_text.lower().startswith("json"):
-                raw_text = raw_text[4:].strip()
-        parsed = json.loads(raw_text)
-        return _normalize_result(parsed, source="gemini-2.5-flash")
+        parsed = json.loads(_strip_json_fence(response.text or "{}"))
+        raw_text = str(parsed.get("raw_text") or "")
+        extracted = parsed.get("extracted")
+        if not isinstance(extracted, dict):
+            extracted = {}
+        return {
+            "processing_status": "completed",
+            "raw_text": raw_text,
+            "extracted_json": extracted,
+        }
     except Exception as exc:
-        return analyze_with_rules(
-            claim,
-            f"Gemini API call failed ({type(exc).__name__}); used deterministic rule engine.",
+        return {
+            "processing_status": "failed",
+            "raw_text": "",
+            "extracted_json": {
+                "error": f"Document extraction failed ({type(exc).__name__})",
+                "file_name": file_name,
+            },
+        }
+
+
+def _expected_documents_for_type(insurance_type: str) -> list[str]:
+    normalized = (insurance_type or "").strip().lower()
+    if normalized in {"auto", "motor", "vehicle", "car"}:
+        return ["repair_invoice", "damage_photo"]
+    if normalized in {"health", "medical"}:
+        return ["medical_bill"]
+    if normalized in {"property", "home"}:
+        return ["damage_photo", "repair_invoice"]
+    return ["supporting_document"]
+
+
+def _compute_deterministic_checks(
+    claim: dict[str, Any],
+    policy: dict[str, Any] | None,
+    documents: list[dict[str, Any]],
+    duplicate_claim_ids: list[str],
+) -> dict[str, Any]:
+    findings: list[dict[str, str]] = []
+    indicators: list[dict[str, str]] = []
+    score = 10
+
+    # 1. Policy existence & validity
+    policy_match = policy is not None
+    vehicle_match: bool | None = None
+    policy_validity_check = "policy_not_found"
+
+    if policy is None:
+        score += 35
+        findings.append(
+            {
+                "check": "Policy Lookup",
+                "status": "failed",
+                "detail": f"Policy '{claim.get('policy_number')}' was not found in policies table.",
+            }
         )
+        indicators.append(
+            {
+                "indicator": "Unverified Policy Number",
+                "severity": "Critical",
+                "detail": "Submitted policy number does not match any policy on record.",
+            }
+        )
+    else:
+        findings.append(
+            {
+                "check": "Policy Lookup",
+                "status": "passed",
+                "detail": f"Matched policy {policy['policy_number']} ({policy['holder_name']}).",
+            }
+        )
+
+        # Policy status & dates
+        incident_dt = _parse_date(claim.get("incident_date"))
+        valid_from_dt = _parse_date(policy.get("valid_from"))
+        valid_to_dt = _parse_date(policy.get("valid_to"))
+
+        if str(policy.get("status", "")).lower() != "active":
+            score += 30
+            policy_validity_check = "inactive_policy"
+            findings.append(
+                {
+                    "check": "Policy Status",
+                    "status": "failed",
+                    "detail": f"Policy status is '{policy.get('status')}', not 'active'.",
+                }
+            )
+            indicators.append(
+                {
+                    "indicator": "Inactive Policy",
+                    "severity": "Critical",
+                    "detail": f"Policy status is '{policy.get('status')}'.",
+                }
+            )
+        elif incident_dt and valid_from_dt and valid_to_dt:
+            if not (valid_from_dt <= incident_dt <= valid_to_dt):
+                score += 32
+                policy_validity_check = "outside_coverage_dates"
+                findings.append(
+                    {
+                        "check": "Policy Coverage Dates",
+                        "status": "failed",
+                        "detail": f"Incident date {claim.get('incident_date')} is outside {policy['valid_from']} to {policy['valid_to']}.",
+                    }
+                )
+                indicators.append(
+                    {
+                        "indicator": "Incident Outside Policy Window",
+                        "severity": "Critical",
+                        "detail": "Incident occurred outside policy active dates.",
+                    }
+                )
+            else:
+                policy_validity_check = "valid"
+                findings.append(
+                    {
+                        "check": "Policy Coverage Dates",
+                        "status": "passed",
+                        "detail": f"Incident date falls within {policy['valid_from']} to {policy['valid_to']}.",
+                    }
+                )
+        else:
+            policy_validity_check = "valid"
+
+        # Coverage limit check
+        claim_amount = float(claim.get("claim_amount") or 0)
+        coverage_limit = float(policy.get("coverage_limit") or 0)
+        if coverage_limit > 0 and claim_amount > coverage_limit:
+            score += 22
+            if policy_validity_check == "valid":
+                policy_validity_check = "exceeds_coverage_limit"
+            findings.append(
+                {
+                    "check": "Coverage Limit",
+                    "status": "failed",
+                    "detail": f"Claimed ${claim_amount:,.2f} exceeds policy limit of ${coverage_limit:,.2f}.",
+                }
+            )
+            indicators.append(
+                {
+                    "indicator": "Exceeds Coverage Limit",
+                    "severity": "High",
+                    "detail": f"Claim exceeds policy coverage cap by ${claim_amount - coverage_limit:,.2f}.",
+                }
+            )
+        elif coverage_limit > 0 and claim_amount >= 0.85 * coverage_limit:
+            score += 10
+            findings.append(
+                {
+                    "check": "Coverage Limit",
+                    "status": "warning",
+                    "detail": f"Claimed ${claim_amount:,.2f} is close to coverage limit (${coverage_limit:,.2f}).",
+                }
+            )
+
+        # Vehicle registration match
+        policy_reg = (policy.get("vehicle_registration") or "").strip().upper()
+        claim_reg = (claim.get("vehicle_registration") or "").strip().upper()
+        if policy_reg or claim_reg:
+            vehicle_match = bool(policy_reg and claim_reg and policy_reg == claim_reg)
+            if not vehicle_match:
+                score += 24
+                findings.append(
+                    {
+                        "check": "Vehicle Registration Match",
+                        "status": "failed",
+                        "detail": f"Claim vehicle '{claim_reg or 'N/A'}' does not match policy vehicle '{policy_reg or 'N/A'}'.",
+                    }
+                )
+                indicators.append(
+                    {
+                        "indicator": "Vehicle Registration Mismatch",
+                        "severity": "High",
+                        "detail": "Submitted vehicle registration differs from policy record.",
+                    }
+                )
+            else:
+                findings.append(
+                    {
+                        "check": "Vehicle Registration Match",
+                        "status": "passed",
+                        "detail": f"Vehicle registration {claim_reg} matches policy.",
+                    }
+                )
+
+    # 2. Duplicate invoice detection
+    duplicate_invoice_detected = len(duplicate_claim_ids) > 0
+    if duplicate_invoice_detected:
+        score += 35
+        findings.append(
+            {
+                "check": "Duplicate Invoice Check",
+                "status": "failed",
+                "detail": f"Invoice '{claim.get('invoice_number')}' already appears on claim(s): {', '.join(duplicate_claim_ids)}.",
+            }
+        )
+        indicators.append(
+            {
+                "indicator": "Duplicate Invoice Number",
+                "severity": "Critical",
+                "detail": f"Shared invoice number with {', '.join(duplicate_claim_ids)}.",
+            }
+        )
+    elif claim.get("invoice_number"):
+        findings.append(
+            {
+                "check": "Duplicate Invoice Check",
+                "status": "passed",
+                "detail": f"Invoice '{claim.get('invoice_number')}' is unique across claims.",
+            }
+        )
+
+    # 3. Document & invoice amount check
+    extracted_amounts: list[float] = []
+    present_categories: set[str] = set()
+    for doc in documents:
+        extracted = doc.get("extracted") or {}
+        if isinstance(extracted, dict):
+            cat = str(extracted.get("document_category") or "").strip().lower()
+            if cat:
+                present_categories.add(cat)
+            raw_amt = extracted.get("invoice_amount")
+            if raw_amt not in (None, ""):
+                try:
+                    extracted_amounts.append(float(raw_amt))
+                except (TypeError, ValueError):
+                    pass
+
+    invoice_amount_match: bool | None = None
+    if extracted_amounts:
+        claim_amount = float(claim.get("claim_amount") or 0)
+        total_extracted = sum(extracted_amounts)
+        invoice_amount_match = abs(total_extracted - claim_amount) <= max(
+            1.0, 0.02 * claim_amount
+        )
+        if not invoice_amount_match:
+            score += 18
+            findings.append(
+                {
+                    "check": "Invoice Amount Match",
+                    "status": "failed",
+                    "detail": f"Extracted document amount (${total_extracted:,.2f}) differs from claimed amount (${claim_amount:,.2f}).",
+                }
+            )
+            indicators.append(
+                {
+                    "indicator": "Invoice Amount Discrepancy",
+                    "severity": "High",
+                    "detail": f"Extracted ${total_extracted:,.2f} vs claimed ${claim_amount:,.2f}.",
+                }
+            )
+        else:
+            findings.append(
+                {
+                    "check": "Invoice Amount Match",
+                    "status": "passed",
+                    "detail": f"Extracted document amount (${total_extracted:,.2f}) aligns with claimed amount.",
+                }
+            )
+
+    # 4. Missing documents check
+    expected_docs = _expected_documents_for_type(claim.get("insurance_type", ""))
+    if not documents:
+        missing_documents = expected_docs
+        score += 14
+        findings.append(
+            {
+                "check": "Supporting Documents",
+                "status": "warning",
+                "detail": f"No documents uploaded yet. Expected: {', '.join(expected_docs)}.",
+            }
+        )
+        indicators.append(
+            {
+                "indicator": "Missing Supporting Documents",
+                "severity": "Medium",
+                "detail": "Claim currently has zero uploaded supporting documents.",
+            }
+        )
+    else:
+        missing_documents = [
+            doc_type
+            for doc_type in expected_docs
+            if present_categories and doc_type not in present_categories
+        ]
+        if missing_documents:
+            score += 8
+            findings.append(
+                {
+                    "check": "Supporting Documents",
+                    "status": "warning",
+                    "detail": f"Missing expected document type(s): {', '.join(missing_documents)}.",
+                }
+            )
+        else:
+            findings.append(
+                {
+                    "check": "Supporting Documents",
+                    "status": "passed",
+                    "detail": f"{len(documents)} document(s) attached to claim.",
+                }
+            )
+
+    score = max(0, min(100, score))
+    priority = _priority_from_score(score)
+
+    return {
+        "policy_match": policy_match,
+        "vehicle_match": vehicle_match,
+        "policy_validity_check": policy_validity_check,
+        "invoice_amount_match": invoice_amount_match,
+        "missing_documents": missing_documents,
+        "duplicate_invoice_detected": duplicate_invoice_detected,
+        "duplicate_claim_ids": duplicate_claim_ids,
+        "findings": findings,
+        "indicators": indicators,
+        "score": score,
+        "priority": priority,
+    }
+
+
+def verify_and_score_claim(
+    claim: dict[str, Any],
+    policy: dict[str, Any] | None,
+    documents: list[dict[str, Any]],
+    duplicate_claim_ids: list[str],
+) -> dict[str, Any]:
+    """Run factual verification checks and generate AI (or rule-engine) summary & risk analysis."""
+    base = _compute_deterministic_checks(claim, policy, documents, duplicate_claim_ids)
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+
+    if api_key:
+        try:
+            client = genai.Client(api_key=api_key)
+            prompt = f"""
+You are ClaimSense AI, an insurance claim verification and fraud risk analyst.
+Given the factual database checks and claim record below, produce a concise executive summary, detailed verification report, and refined risk explanation.
+
+Return strict JSON:
+{{
+  "ai_summary": <2-3 sentence verification summary>,
+  "ai_report": <structured multi-point assessment covering policy match, vehicle/coverage alignment, document completeness, and duplicate checks>,
+  "priority": <"Low" | "Medium" | "High" | "Critical">,
+  "score": <integer 0-100>,
+  "explanation": <2-3 sentence risk score justification>
+}}
+
+Claim: {json.dumps(claim, default=str)}
+Policy: {json.dumps(policy, default=str)}
+Factual Checks: {json.dumps(base, default=str)}
+""".strip()
+
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            parsed = json.loads(_strip_json_fence(response.text or "{}"))
+            score = int(round(float(parsed.get("score", base["score"]))))
+            score = max(0, min(100, score))
+            priority = str(parsed.get("priority", "")).strip()
+            if priority not in VALID_PRIORITIES:
+                priority = _priority_from_score(score)
+
+            return {
+                **base,
+                "score": score,
+                "priority": priority,
+                "ai_summary": str(parsed.get("ai_summary") or "").strip()
+                or f"Claim {claim['id']} verified with {priority} risk ({score}/100).",
+                "ai_report": str(parsed.get("ai_report") or "").strip()
+                or "Gemini verification completed.",
+                "explanation": str(parsed.get("explanation") or "").strip()
+                or f"Risk score {score}/100 assigned by Gemini AI based on policy and document checks.",
+            }
+        except Exception:
+            pass
+
+    ai_summary = (
+        f"Claim {claim['id']} evaluated via deterministic verification engine: "
+        f"Policy Match={'Yes' if base['policy_match'] else 'No'}, "
+        f"Validity={base['policy_validity_check']}, "
+        f"Duplicate Invoice={'Detected' if base['duplicate_invoice_detected'] else 'None'}, "
+        f"Risk={base['priority']} ({base['score']}/100)."
+    )
+    ai_report = "\n".join(
+        f"- [{f['status'].upper()}] {f['check']}: {f['detail']}"
+        for f in base["findings"]
+    )
+    explanation = (
+        f"Assigned {base['priority']} priority (score {base['score']}/100) from "
+        f"{len(base['indicators'])} risk indicator(s) across policy, vehicle, document, and duplicate checks."
+    )
+
+    return {
+        **base,
+        "ai_summary": ai_summary,
+        "ai_report": ai_report,
+        "explanation": explanation,
+    }
