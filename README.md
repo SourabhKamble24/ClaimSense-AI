@@ -1,82 +1,70 @@
-# ClaimSense AI — Intelligent Insurance Claim Verification & Risk Analysis System
+<div align="center">
 
-Full-stack insurance claim verification, document extraction, and explainable risk analysis platform built with **Python Flask + SQLite + Google Gemini AI (`google-genai`)** (`backend/`) and **React + TypeScript + Vite + Tailwind CSS + Lucide React + Recharts** (`frontend/`).
+# 🛡️ ClaimSense AI
 
-## Key Highlights
+### Intelligent Insurance Claim Verification & Explainable Risk Analysis System
 
-- **Clean Empty SQLite Database**: Starts with 6 empty SQLite tables (`policies`, `claims`, `claim_documents`, `verification_results`, `risk_analyses`, `audit_logs`) — zero fake or seeded demo data, and no login/registration gate.
-- **Role-Based Workspace Without Login**: Open directly into the application shell with a `260px` sidebar and **Role Switcher** (`Insurance Officer`, `Customer`, `Admin`).
-- **Gemini AI Document Extraction**: Upload `PDF`, `JPG`, or `PNG` documents and extract structured fields (`policyNumber`, `customerName`, `vehicleRegistration`, `invoiceNumber`, `invoiceDate`, `repairAmount`, `policyValidFrom`, `policyValidTo`, `repairCenter`) using `google-genai` (`gemini-2.5-flash`), with an editable validation form to save corrections.
-- **Deterministic SQLite Verification & Explainable Risk**: Compares submitted claims, extracted document fields, and the `policies` table using strictly parameterized SQL queries (`?` placeholders, no SQL string concatenation):
-  - Policy number & holder verification
-  - Vehicle registration alignment
-  - Policy validity dates (`incident_date` between `valid_from` and `valid_to`) & coverage limit
-  - Invoice/repair estimate amount comparison
-  - Missing supporting document detection (`repair_invoice` vs `damage_photo`)
-  - Duplicate invoice detection across `claims` and `claim_documents`
-  - Explainable `Low` / `Medium` / `High` review priority with rule codes, points, and evidence (never labels mismatches as confirmed fraud and never auto-approves/rejects).
-- **Officer Review & Audit Trail**: Insurance Officers record `Approved`, `Rejected`, or `Additional Documents Required` decisions with mandatory comments, confirmation dialogs, and full `audit_logs` tracking.
+[![React](https://img.shields.io/badge/React-19-0F172A?style=for-the-badge&logo=react&logoColor=61DAFB)](https://react.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5-0F172A?style=for-the-badge&logo=typescript&logoColor=3178C6)](https://www.typescriptlang.org/)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-0F172A?style=for-the-badge&logo=tailwindcss&logoColor=06B6D4)](https://tailwindcss.com/)
+[![Python](https://img.shields.io/badge/Python-3.10+-0F172A?style=for-the-badge&logo=python&logoColor=3776AB)](https://www.python.org/)
+[![Flask](https://img.shields.io/badge/Flask-3-0F172A?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
+[![SQLite](https://img.shields.io/badge/SQLite-Built--in-0D9488?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![Gemini AI](https://img.shields.io/badge/Google_Gemini-AI_Extraction-0D9488?style=for-the-badge&logo=googlegemini&logoColor=white)](https://ai.google.dev/)
+
+A full-stack InsurTech platform that automates **document data extraction**, runs **deterministic policy & duplicate-invoice verification**, and produces **explainable risk scores** to help insurance officers review claims faster and more accurately.
+
+[Features](#-features) • [Workflow](#-how-it-works) • [Quick Start](#-quick-start) • [API Reference](#-rest-api-reference) • [Project Structure](#-project-structure)
+
+</div>
 
 ---
 
-## Project Structure
+## ✨ Features
 
-```text
-backend/
-  .env.example
-  requirements.txt
-  db.py               # 6-table SQLite schema & parameterized helpers
-  ai_service.py       # google-genai structured extraction & neutral summary/report
-  verification.py     # Deterministic SQLite checks & explainable risk scoring
-  app.py              # Flask REST API with CORS enabled
-frontend/
-  .env.example
-  vite.config.ts
-  src/
-    App.tsx           # 260px sidebar, breadcrumb header, Role Switcher
-    types/claim.ts    # TypeScript interfaces
-    services/api.ts   # Typed API client using VITE_API_BASE_URL
-    lib/format.ts
-    components/
-      PoliciesView.tsx
-      ReportsAuditView.tsx
-      ClaimDetailModal.tsx
-      ui/
-        Badges.tsx
-        ConfirmDialog.tsx
-        EmptyState.tsx
-        Skeleton.tsx
-        ToastProvider.tsx
-        toastContext.ts
-    pages/
-      DashboardPage.tsx     # Customer & Admin/Officer dashboards
-      NewClaimPage.tsx      # Policy Registry modal + multi-file claim submission
-      DocumentsPage.tsx     # PDF/JPG/PNG preview, Gemini extraction & field editor
-      VerificationPage.tsx  # Side-by-side comparison & Gemini verification report
-      RiskAnalysisPage.tsx  # Explainable risk priority, chart & rule evidence
-      OfficerReviewPage.tsx # Searchable/sortable queue, drawer & decision controls
-      ReportsPage.tsx       # Recharts analytics, repair-center stats & CSV/JSON export
+- **Zero Demo Data, Zero Login Friction** — Starts with 6 clean, empty SQLite tables and opens directly into the app with a **Role Switcher** (`Insurance Officer`, `Customer`, `Admin`).
+- **Real Policy Registry** — Add and manage real insurance policies (`POL-...`), holder details, vehicle registrations, validity dates, and coverage limits.
+- **Multi-File Document Upload & Preview** — Upload `PDF`, `JPG`, and `PNG` claim documents (invoices, estimates, damage photos) with live in-app preview.
+- **Gemini AI Structured Extraction** — Uses `google-genai` (`gemini-2.5-flash`) to extract `policyNumber`, `customerName`, `vehicleRegistration`, `invoiceNumber`, `invoiceDate`, `repairAmount`, `policyValidFrom`, `policyValidTo`, and `repairCenter` into an editable form.
+- **Deterministic Verification Engine** — Runs parameterized SQLite checks comparing the submitted claim, extracted document fields, and policy record:
+  - Policy number & holder match
+  - Vehicle registration alignment
+  - Incident date within policy validity & coverage limit
+  - Invoice & repair estimate amount check
+  - Missing supporting document detection (`repair_invoice` vs `damage_photo`)
+  - Duplicate invoice detection across all stored claims and documents
+- **Explainable Risk Scoring (`Low` / `Medium` / `High`)** — Shows exact rule codes, point contributions, and evidence fields to guide manual review (never accuses customers of fraud or auto-approves/rejects).
+- **Officer Review & Audit Trail** — Approve, Reject, or Request Additional Documents with mandatory comments, confirmation modals, and a complete `audit_logs` history.
+- **Analytics & Exports** — Interactive Recharts dashboards with **CSV** and **JSON** report downloads.
+
+---
+
+## 🔄 How It Works
+
+```mermaid
+flowchart LR
+    A["1. Register Policy"] --> B["2. Submit Claim + Docs"]
+    B --> C["3. Gemini AI Extraction"]
+    C --> D["4. Deterministic SQLite Checks"]
+    D --> E["5. Explainable Risk & Officer Review"]
 ```
 
 ---
 
-## Backend REST API Endpoints
+## 🧰 Tech Stack
 
-- `GET /api/health` — Backend status, SQLite counts, and `gemini_configured` flag
-- `GET /api/policies` & `POST /api/policies` — List and register real policies
-- `GET /api/claims` & `POST /api/claims` — Search/filter claims (`search`, `status`, `priority`) and submit new claims
-- `GET /api/claims/<id>` — Full claim bundle (`claim`, `policy`, `documents`, `verification`, `risk`, `audit_logs`)
-- `POST /api/claims/<id>/documents` & `PATCH /api/claims/<id>/documents/<doc_id>` — Upload `PDF`/`JPG`/`PNG` and save edited extracted fields
-- `POST /api/claims/<id>/extract` — Extract structured fields from uploaded documents using Gemini AI
-- `POST /api/claims/<id>/verify` & `GET /api/claims/<id>/risk` — Run deterministic checks + Gemini report and retrieve risk breakdown
-- `POST /api/claims/<id>/review` & `PATCH /api/claims/<id>/status` — Record officer decisions with mandatory comment and audit logging
-- `GET /api/dashboard/stats`, `GET /api/reports`, `GET /api/audit-logs` — Live analytics, reports, and audit trail
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4, Lucide React, Recharts |
+| **Backend** | Python, Flask, Flask-CORS, `python-dotenv` |
+| **Database** | Built-in `sqlite3` (`claimsense.db`, strictly parameterized queries) |
+| **AI Engine** | Google Gemini API via `google-genai` (`gemini-2.5-flash`) |
 
 ---
 
-## Setup & Running Locally
+## 🚀 Quick Start
 
-### 1. Backend (`backend/`)
+### 1️⃣ Start the Backend (`backend/`)
 
 ```powershell
 cd backend
@@ -84,20 +72,71 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 copy .env.example .env
-# Add your GEMINI_API_KEY in backend/.env to enable Gemini AI extraction & reports
+```
+
+Open `backend/.env` and add your Gemini API key:
+
+```env
+GEMINI_API_KEY=your_gemini_api_key_here
+FLASK_PORT=5000
+```
+
+Run Flask:
+
+```powershell
 python app.py
 ```
 
-The Flask server runs on `http://localhost:5000` by default (`FLASK_PORT=5000`).
+> Backend runs at `http://localhost:5000`
 
-### 2. Frontend (`frontend/`)
+### 2️⃣ Start the Frontend (`frontend/`)
 
 ```powershell
 cd frontend
 npm install
 copy .env.example .env
-# VITE_API_BASE_URL=http://localhost:5000
 npm run dev
 ```
 
-Open `http://localhost:5173` in your browser.
+> Open **`http://localhost:5173`** in your browser.
+
+---
+
+## 📡 REST API Reference
+
+| Method & Endpoint | Purpose |
+| :--- | :--- |
+| `GET /api/health` | Service health, DB counts, and Gemini status |
+| `GET /api/policies` & `POST /api/policies` | List and register insurance policies |
+| `GET /api/claims` & `POST /api/claims` | Search/filter claims (`search`, `status`, `priority`) and submit claims |
+| `GET /api/claims/<id>` | Full claim bundle (claim, policy, documents, verification, risk, audit logs) |
+| `POST /api/claims/<id>/documents` | Upload `PDF`, `JPG`, or `PNG` supporting documents |
+| `PATCH /api/claims/<id>/documents/<doc_id>` | Save edited extracted document fields |
+| `POST /api/claims/<id>/extract` | Extract structured JSON fields via Gemini AI |
+| `POST /api/claims/<id>/verify` | Run deterministic checks + generate neutral verification report |
+| `GET /api/claims/<id>/risk` | Retrieve explainable risk priority, score, and rule evidence |
+| `POST /api/claims/<id>/review` & `PATCH /api/claims/<id>/status` | Record officer decision (`Approved`, `Rejected`, `Additional Documents Required`) |
+| `GET /api/dashboard/stats` & `GET /api/reports` | Dashboard KPIs, verification reports, and aggregations |
+| `GET /api/audit-logs` | Full system audit trail |
+
+---
+
+## 📂 Project Structure
+
+```text
+ClaimSense-AI/
+├── backend/
+│   ├── app.py              # Flask REST API & CORS
+│   ├── db.py               # 6-table SQLite schema & parameterized queries
+│   ├── ai_service.py       # Gemini AI structured extraction & summary
+│   ├── verification.py     # Rule-based checks & explainable risk scoring
+│   ├── requirements.txt
+│   └── .env.example
+└── frontend/
+    ├── src/
+    │   ├── App.tsx         # 260px sidebar, breadcrumb header, Role Switcher
+    │   ├── services/api.ts # Typed API client (VITE_API_BASE_URL)
+    │   ├── components/     # Reusable UI (Toasts, ConfirmDialog, Badges, Skeletons)
+    │   └── pages/          # Dashboard, NewClaim, Documents, Verification, Risk, Review, Reports
+    └── .env.example
+```
