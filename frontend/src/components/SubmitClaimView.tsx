@@ -1,124 +1,107 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react';
-import {
-  AlertCircle,
-  FileText,
-  Loader2,
-  ShieldCheck,
-  Sparkles,
-  Upload,
-} from 'lucide-react';
-import { api } from '../lib/api';
-import type { AuditLog, Claim } from '../types/claim';
+import { FileUp, Loader2, ShieldCheck } from 'lucide-react';
+import { api } from '../services/api';
+import type { ActorRole } from '../types/claim';
+import { useToast } from './ui/toastContext';
 
 interface SubmitClaimViewProps {
-  geminiConfigured: boolean;
-  onClaimCreated: (claim: Claim, logs: AuditLog[]) => void;
+  actorRole: ActorRole;
+  onClaimCreated: (claimId: string) => void;
   onCancel: () => void;
 }
 
-const CLAIM_TYPES = [
-  'Auto',
-  'Health',
-  'Property',
-  'Travel',
-  'Life',
-  'Commercial',
-];
+const INSURANCE_TYPES = ['Motor', 'Auto', 'Health', 'Property', 'Travel'];
 
 export function SubmitClaimView({
-  geminiConfigured,
+  actorRole,
   onClaimCreated,
   onCancel,
 }: SubmitClaimViewProps) {
-  const [today] = useState(() => new Date().toISOString().slice(0, 10));
+  const { notify } = useToast();
 
+  const [customerName, setCustomerName] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
   const [policyNumber, setPolicyNumber] = useState('');
-  const [claimantName, setClaimantName] = useState('');
-  const [claimantEmail, setClaimantEmail] = useState('');
-  const [claimantPhone, setClaimantPhone] = useState('');
-  const [claimType, setClaimType] = useState('Auto');
+  const [insuranceType, setInsuranceType] = useState('Motor');
+  const [vehicleRegistration, setVehicleRegistration] = useState('');
   const [incidentDate, setIncidentDate] = useState(() =>
     new Date().toISOString().slice(0, 10),
   );
-  const [reportedDate, setReportedDate] = useState(() =>
-    new Date().toISOString().slice(0, 10),
-  );
-  const [incidentLocation, setIncidentLocation] = useState('');
-  const [claimedAmount, setClaimedAmount] = useState('');
-  const [policyCoverageLimit, setPolicyCoverageLimit] = useState('');
-  const [policyStartDate, setPolicyStartDate] = useState('');
-  const [priorClaimsCount, setPriorClaimsCount] = useState('0');
+  const [claimAmount, setClaimAmount] = useState('');
+  const [repairCenter, setRepairCenter] = useState('');
+  const [invoiceNumber, setInvoiceNumber] = useState('');
   const [incidentDescription, setIncidentDescription] = useState('');
-  const [supportingEvidence, setSupportingEvidence] = useState('');
-  const [documentFilename, setDocumentFilename] = useState('');
-  const [documentContent, setDocumentContent] = useState('');
-  const [autoAnalyze, setAutoAnalyze] = useState(true);
-
+  const [attachedFile, setAttachedFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  const handleFileUpload = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setDocumentFilename(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      setDocumentContent(result.slice(0, 12000));
-    };
-    reader.onerror = () => {
-      setError('Could not read the selected text file.');
-    };
-    reader.readAsText(file);
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] ?? null;
+    if (!file) {
+      setAttachedFile(null);
+      return;
+    }
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    if (!['pdf', 'jpg', 'jpeg', 'png'].includes(ext)) {
+      notify({
+        type: 'error',
+        title: 'Unsupported File Type',
+        description: 'Only PDF, JPG, and PNG documents are supported.',
+      });
+      e.target.value = '';
+      return;
+    }
+    setAttachedFile(file);
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setError(null);
-
-    const parsedAmount = Number(claimedAmount);
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      setError('Claimed amount must be a positive number.');
-      return;
-    }
-
-    const parsedLimit =
-      policyCoverageLimit.trim() !== '' ? Number(policyCoverageLimit) : null;
-    if (
-      parsedLimit !== null &&
-      (!Number.isFinite(parsedLimit) || parsedLimit < 0)
-    ) {
-      setError('Policy coverage limit must be zero or positive.');
+    const amountNum = Number(claimAmount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      notify({
+        type: 'error',
+        title: 'Invalid Claim Amount',
+        description: 'Claim amount must be greater than zero.',
+      });
       return;
     }
 
     setSubmitting(true);
     try {
-      const result = await api.createClaim({
-        policy_number: policyNumber.trim(),
-        claimant_name: claimantName.trim(),
-        claimant_email: claimantEmail.trim() || undefined,
-        claimant_phone: claimantPhone.trim() || undefined,
-        claim_type: claimType,
-        incident_date: incidentDate,
-        reported_date: reportedDate || today,
-        incident_location: incidentLocation.trim() || undefined,
-        claimed_amount: parsedAmount,
-        policy_coverage_limit: parsedLimit,
-        policy_start_date: policyStartDate || undefined,
-        prior_claims_count: Number(priorClaimsCount) || 0,
-        incident_description: incidentDescription.trim(),
-        supporting_evidence: supportingEvidence.trim() || undefined,
-        document_filename: documentFilename || undefined,
-        document_content: documentContent.trim() || undefined,
-        auto_analyze: autoAnalyze,
-      });
-      onClaimCreated(result.claim, result.audit_logs);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Failed to submit insurance claim.',
+      const bundle = await api.createClaim(
+        {
+          customer_name: customerName.trim(),
+          customer_email: customerEmail.trim() || undefined,
+          policy_number: policyNumber.trim(),
+          insurance_type: insuranceType,
+          vehicle_registration: vehicleRegistration.trim() || undefined,
+          incident_date: incidentDate,
+          incident_description: incidentDescription.trim(),
+          claim_amount: amountNum,
+          repair_center: repairCenter.trim() || undefined,
+          invoice_number: invoiceNumber.trim() || undefined,
+        },
+        actorRole,
       );
+
+      if (attachedFile) {
+        await api.uploadDocument(bundle.claim.id, attachedFile, actorRole);
+      }
+
+      notify({
+        type: 'success',
+        title: `Claim ${bundle.claim.id} Submitted`,
+        description: attachedFile
+          ? 'Claim and supporting document uploaded. Open Inspector to extract & verify.'
+          : 'Claim stored in SQLite and initial verification checks completed.',
+      });
+      onClaimCreated(bundle.claim.id);
+    } catch (err) {
+      notify({
+        type: 'error',
+        title: 'Submission Failed',
+        description:
+          err instanceof Error ? err.message : 'Could not create claim.',
+      });
     } finally {
       setSubmitting(false);
     }
@@ -127,284 +110,158 @@ export function SubmitClaimView({
   return (
     <div className="mx-auto max-w-4xl">
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs sm:p-8">
-        <div className="mb-6 flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-5">
-          <div>
-            <h2 className="text-xl font-bold text-slate-900">
-              Submit Insurance Claim for Verification
-            </h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Enter policy, claimant, and incident details. ClaimSense AI stores
-              the record in SQLite and runs risk &amp; fraud verification.
-            </p>
-          </div>
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
-              geminiConfigured
-                ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
-                : 'border-amber-200 bg-amber-50 text-amber-800'
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {geminiConfigured
-              ? 'Gemini AI Engine Active'
-              : 'Rule-Engine Fallback (GEMINI_API_KEY unset)'}
-          </span>
+        <div className="mb-6 border-b border-slate-100 pb-4">
+          <h2 className="text-lg font-bold text-[#0F172A]">
+            Submit New Insurance Claim
+          </h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Submitting as <span className="font-semibold">{actorRole}</span>.
+            Attach a PDF, JPG, or PNG invoice/photo for Gemini AI extraction.
+          </p>
         </div>
 
-        {error && (
-          <div className="mb-6 flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-            <span>{error}</span>
-          </div>
-        )}
-
-        <form onSubmit={handleSubmit} className="space-y-7">
-          {/* Section 1: Policy & Claimant */}
-          <section className="space-y-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              1. Policy &amp; Claimant Information
-            </h3>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Policy Number" required>
-                <input
-                  type="text"
-                  required
-                  value={policyNumber}
-                  onChange={(e) => setPolicyNumber(e.target.value)}
-                  placeholder="e.g. POL-2026-88412"
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Claimant Full Name" required>
-                <input
-                  type="text"
-                  required
-                  value={claimantName}
-                  onChange={(e) => setClaimantName(e.target.value)}
-                  placeholder="Full legal name"
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Claimant Email">
-                <input
-                  type="email"
-                  value={claimantEmail}
-                  onChange={(e) => setClaimantEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Claimant Phone">
-                <input
-                  type="tel"
-                  value={claimantPhone}
-                  onChange={(e) => setClaimantPhone(e.target.value)}
-                  placeholder="+1 (555) 000-0000"
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Policy Start Date">
-                <input
-                  type="date"
-                  value={policyStartDate}
-                  onChange={(e) => setPolicyStartDate(e.target.value)}
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Policy Coverage Limit ($)">
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={policyCoverageLimit}
-                  onChange={(e) => setPolicyCoverageLimit(e.target.value)}
-                  placeholder="e.g. 50000"
-                  className={inputClass}
-                />
-              </Field>
-            </div>
-          </section>
-
-          {/* Section 2: Incident & Financial Details */}
-          <section className="space-y-4 border-t border-slate-100 pt-6">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              2. Incident &amp; Claim Details
-            </h3>
-            <div className="grid gap-4 sm:grid-cols-3">
-              <Field label="Claim Type" required>
-                <select
-                  value={claimType}
-                  onChange={(e) => setClaimType(e.target.value)}
-                  className={inputClass}
-                >
-                  {CLAIM_TYPES.map((type) => (
-                    <option key={type} value={type}>
-                      {type}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="Claimed Amount ($)" required>
-                <input
-                  type="number"
-                  required
-                  min="0.01"
-                  step="0.01"
-                  value={claimedAmount}
-                  onChange={(e) => setClaimedAmount(e.target.value)}
-                  placeholder="0.00"
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Prior Claims Count">
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={priorClaimsCount}
-                  onChange={(e) => setPriorClaimsCount(e.target.value)}
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Incident Date" required>
-                <input
-                  type="date"
-                  required
-                  value={incidentDate}
-                  onChange={(e) => setIncidentDate(e.target.value)}
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Reported Date">
-                <input
-                  type="date"
-                  value={reportedDate}
-                  onChange={(e) => setReportedDate(e.target.value)}
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Incident Location">
-                <input
-                  type="text"
-                  value={incidentLocation}
-                  onChange={(e) => setIncidentLocation(e.target.value)}
-                  placeholder="City, State or Address"
-                  className={inputClass}
-                />
-              </Field>
-            </div>
-
-            <Field label="Incident Description" required>
-              <textarea
-                required
-                rows={4}
-                value={incidentDescription}
-                onChange={(e) => setIncidentDescription(e.target.value)}
-                placeholder="Describe what happened, timeline, involved parties, and damages..."
-                className={inputClass}
-              />
-            </Field>
-          </section>
-
-          {/* Section 3: Supporting Evidence & Documents */}
-          <section className="space-y-4 border-t border-slate-100 pt-6">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              3. Supporting Evidence &amp; Document Record
-            </h3>
-
-            <Field label="Supporting Evidence Summary (Police report #, invoice IDs, witness info)">
-              <textarea
-                rows={2}
-                value={supportingEvidence}
-                onChange={(e) => setSupportingEvidence(e.target.value)}
-                placeholder="List reference numbers, repair estimates, medical invoices, or witness statements..."
-                className={inputClass}
-              />
-            </Field>
-
-            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600">
-                    <FileText className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-medium text-slate-800">
-                      Attach Claim Document Text (optional)
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      Upload a `.txt`, `.csv`, `.json`, or `.md` report for AI
-                      cross-verification
-                    </p>
-                  </div>
-                </div>
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-xs transition hover:bg-slate-50">
-                  <Upload className="h-3.5 w-3.5" />
-                  {documentFilename ? 'Replace File' : 'Upload Text File'}
-                  <input
-                    type="file"
-                    accept=".txt,.csv,.json,.md,.log"
-                    onChange={handleFileUpload}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-              {documentFilename && (
-                <p className="mt-2.5 text-xs font-medium text-indigo-700">
-                  Attached: {documentFilename} ({documentContent.length} chars)
-                </p>
-              )}
-              <textarea
-                rows={3}
-                value={documentContent}
-                onChange={(e) => setDocumentContent(e.target.value)}
-                placeholder="Or paste invoice / police report / adjuster transcript text directly here..."
-                className={`${inputClass} mt-3 bg-white`}
-              />
-            </div>
-          </section>
-
-          {/* Auto Analyze Toggle & Submit */}
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-5">
-            <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+        <form onSubmit={handleSubmit} className="space-y-6">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Customer Name" required>
               <input
-                type="checkbox"
-                checked={autoAnalyze}
-                onChange={(e) => setAutoAnalyze(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                type="text"
+                required
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                placeholder="Full name"
+                className={inputClass}
               />
-              <span className="font-medium">
-                Run AI Verification &amp; Risk Analysis immediately upon submission
-              </span>
-            </label>
+            </Field>
+            <Field label="Customer Email">
+              <input
+                type="email"
+                value={customerEmail}
+                onChange={(e) => setCustomerEmail(e.target.value)}
+                placeholder="customer@example.com"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Policy Number" required>
+              <input
+                type="text"
+                required
+                value={policyNumber}
+                onChange={(e) => setPolicyNumber(e.target.value)}
+                placeholder="e.g. POL-2026-1001"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Insurance Type" required>
+              <select
+                value={insuranceType}
+                onChange={(e) => setInsuranceType(e.target.value)}
+                className={inputClass}
+              >
+                {INSURANCE_TYPES.map((type) => (
+                  <option key={type} value={type}>
+                    {type}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Vehicle Registration">
+              <input
+                type="text"
+                value={vehicleRegistration}
+                onChange={(e) => setVehicleRegistration(e.target.value)}
+                placeholder="e.g. MH-12-AB-1234"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Incident Date" required>
+              <input
+                type="date"
+                required
+                value={incidentDate}
+                onChange={(e) => setIncidentDate(e.target.value)}
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Claim Amount ($)" required>
+              <input
+                type="number"
+                required
+                min="0.01"
+                step="0.01"
+                value={claimAmount}
+                onChange={(e) => setClaimAmount(e.target.value)}
+                placeholder="0.00"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Repair Center">
+              <input
+                type="text"
+                value={repairCenter}
+                onChange={(e) => setRepairCenter(e.target.value)}
+                placeholder="Authorized workshop or hospital"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Invoice Number">
+              <input
+                type="text"
+                value={invoiceNumber}
+                onChange={(e) => setInvoiceNumber(e.target.value)}
+                placeholder="e.g. INV-9901"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Supporting Document (PDF, JPG, PNG)">
+              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 transition hover:border-[#0D9488] hover:bg-teal-50/40">
+                <span className="truncate font-medium">
+                  {attachedFile
+                    ? `${attachedFile.name} (${Math.round(attachedFile.size / 1024)} KB)`
+                    : 'Choose PDF, JPG, or PNG...'}
+                </span>
+                <FileUp className="h-4 w-4 shrink-0 text-[#0D9488]" />
+                <input
+                  type="file"
+                  accept=".pdf,.jpg,.jpeg,.png"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+              </label>
+            </Field>
+          </div>
 
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={onCancel}
-                disabled={submitting}
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-800 disabled:opacity-60"
-              >
-                {submitting ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Verifying Claim...
-                  </>
-                ) : (
-                  <>
-                    <ShieldCheck className="h-4 w-4" />
-                    Submit &amp; Verify Claim
-                  </>
-                )}
-              </button>
-            </div>
+          <Field label="Incident Description" required>
+            <textarea
+              required
+              rows={4}
+              value={incidentDescription}
+              onChange={(e) => setIncidentDescription(e.target.value)}
+              placeholder="Describe the incident, damages, and supporting context..."
+              className={inputClass}
+            />
+          </Field>
+
+          <div className="flex items-center justify-end gap-3 border-t border-slate-100 pt-5">
+            <button
+              type="button"
+              onClick={onCancel}
+              disabled={submitting}
+              className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#0D9488] px-5 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-teal-700 disabled:opacity-60"
+            >
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ShieldCheck className="h-4 w-4" />
+              )}
+              {submitting ? 'Submitting...' : 'Submit Claim'}
+            </button>
           </div>
         </form>
       </div>
@@ -413,7 +270,7 @@ export function SubmitClaimView({
 }
 
 const inputClass =
-  'w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/15';
+  'w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder:text-slate-400 focus:border-[#0D9488] focus:outline-none focus:ring-2 focus:ring-teal-500/15';
 
 function Field({
   label,
@@ -426,7 +283,7 @@ function Field({
 }) {
   return (
     <label className="block space-y-1.5">
-      <span className="block text-xs font-medium text-slate-700">
+      <span className="block text-xs font-semibold text-slate-700">
         {label}
         {required && <span className="ml-0.5 text-rose-500">*</span>}
       </span>

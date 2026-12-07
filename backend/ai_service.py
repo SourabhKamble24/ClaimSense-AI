@@ -1,0 +1,205 @@
+import json
+import os
+from typing import Any
+
+from google import genai
+from google.genai import types
+
+EXTRACTION_FIELDS = (
+    "policyNumber",
+    "customerName",
+    "vehicleRegistration",
+    "invoiceNumber",
+    "invoiceDate",
+    "repairAmount",
+    "policyValidFrom",
+    "policyValidTo",
+    "repairCenter",
+)
+
+
+class GeminiConfigurationError(RuntimeError):
+    """Raised when GEMINI_API_KEY is missing or empty."""
+
+
+class GeminiServiceError(RuntimeError):
+    """Raised when a Gemini API call fails."""
+
+
+def is_gemini_configured() -> bool:
+    """Return True if a non-empty GEMINI_API_KEY is present in the environment."""
+    return bool(os.getenv("GEMINI_API_KEY", "").strip())
+
+
+def _get_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise GeminiConfigurationError(
+            "GEMINI_API_KEY is not configured in backend/.env. Set a valid Gemini API key to run AI extraction."
+        )
+    return genai.Client(api_key=api_key)
+
+
+def _strip_json_fence(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+    return text
+
+
+def extract_document_with_gemini(
+    file_bytes: bytes | None = None,
+    mime_type: str | None = None,
+    raw_text: str | None = None,
+    file_name: str = "",
+) -> dict[str, Any]:
+    """Extract structured claim fields from a PDF/JPG/PNG or text using Gemini.
+
+    Raises GeminiConfigurationError if GEMINI_API_KEY is missing, or
+    GeminiServiceError if the API call fails. Never fakes AI output.
+    """
+    client = _get_client()
+
+    contents: list[Any] = []
+    if file_bytes and mime_type:
+        contents.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+
+    text_context = (raw_text or "").strip()
+    prompt = f"""
+You are a document data extraction assistant for an insurance claims system.
+Extract ONLY facts explicitly visible in the provided document{' (' + file_name + ')' if file_name else ''} or text.
+If a field is not present or cannot be read with confidence, set it to null.
+
+Return a JSON object with these exact keys:
+- policyNumber (string or null)
+- customerName (string or null)
+- vehicleRegistration (string or null)
+- invoiceNumber (string or null)
+- invoiceDate (YYYY-MM-DD string or null)
+- repairAmount (number or null)
+- policyValidFrom (YYYY-MM-DD string or null)
+- policyValidTo (YYYY-MM-DD string or null)
+- repairCenter (string or null)
+""".strip()
+
+    if text_context:
+        prompt = f"{prompt}\n\nDocument Text:\n{text_context[:12000]}"
+
+    contents.append(prompt)
+
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "policyNumber": types.Schema(type=types.Type.STRING, nullable=True),
+            "customerName": types.Schema(type=types.Type.STRING, nullable=True),
+            "vehicleRegistration": types.Schema(type=types.Type.STRING, nullable=True),
+            "invoiceNumber": types.Schema(type=types.Type.STRING, nullable=True),
+            "invoiceDate": types.Schema(type=types.Type.STRING, nullable=True),
+            "repairAmount": types.Schema(type=types.Type.NUMBER, nullable=True),
+            "policyValidFrom": types.Schema(type=types.Type.STRING, nullable=True),
+            "policyValidTo": types.Schema(type=types.Type.STRING, nullable=True),
+            "repairCenter": types.Schema(type=types.Type.STRING, nullable=True),
+        },
+        required=list(EXTRACTION_FIELDS),
+    )
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=0.0,
+            ),
+        )
+        raw_response = _strip_json_fence(response.text or "")
+        parsed = json.loads(raw_response)
+        if not isinstance(parsed, dict):
+            raise GeminiServiceError("Gemini returned a non-object JSON payload.")
+
+        normalized: dict[str, Any] = {}
+        for key in EXTRACTION_FIELDS:
+            val = parsed.get(key)
+            if key == "repairAmount" and val is not None:
+                try:
+                    val = float(val)
+                except (TypeError, ValueError):
+                    val = None
+            elif isinstance(val, str):
+                val = val.strip() or None
+            normalized[key] = val
+        return normalized
+    except GeminiConfigurationError:
+        raise
+    except Exception as exc:
+        raise GeminiServiceError(
+            f"Gemini document extraction failed: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def generate_verification_report_with_gemini(
+    claim: dict[str, Any],
+    policy: dict[str, Any] | None,
+    verification_facts: dict[str, Any],
+    risk_assessment: dict[str, Any],
+) -> dict[str, str]:
+    """Generate a neutral summary and human-readable verification report via Gemini.
+
+    Never labels a mismatch as confirmed fraud and never auto-approves or auto-rejects.
+    """
+    client = _get_client()
+
+    prompt = f"""
+You are ClaimSense AI, assisting an Insurance Officer with claim verification.
+Based strictly on the factual checks below, write:
+1. "ai_summary": A concise, neutral 2-3 sentence overview of verification status and any discrepancies or missing items.
+2. "ai_report": A clear, human-readable verification report with bullet points explaining policy checks, vehicle checks, amount alignment, missing documents, and duplicate invoice checks.
+
+STRICT RULES:
+- Maintain a neutral, objective tone.
+- NEVER label any mismatch or discrepancy as "confirmed fraud" or "fraudulent". Refer to discrepancies neutrally (e.g., "mismatch requiring officer review").
+- NEVER auto-approve or auto-reject the claim or state a final approval/rejection decision.
+
+Return strict JSON:
+{{
+  "ai_summary": "...",
+  "ai_report": "..."
+}}
+
+Claim Record: {json.dumps(claim, default=str)}
+Policy Record: {json.dumps(policy, default=str)}
+Deterministic Checks: {json.dumps(verification_facts, default=str)}
+Risk Assessment: {json.dumps(risk_assessment, default=str)}
+""".strip()
+
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "ai_summary": types.Schema(type=types.Type.STRING),
+            "ai_report": types.Schema(type=types.Type.STRING),
+        },
+        required=["ai_summary", "ai_report"],
+    )
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=0.2,
+            ),
+        )
+        parsed = json.loads(_strip_json_fence(response.text or ""))
+        return {
+            "ai_summary": str(parsed.get("ai_summary") or "").strip(),
+            "ai_report": str(parsed.get("ai_report") or "").strip(),
+        }
+    except Exception as exc:
+        raise GeminiServiceError(
+            f"Gemini report generation failed: {type(exc).__name__}: {exc}"
+        ) from exc

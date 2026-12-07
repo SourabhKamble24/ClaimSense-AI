@@ -6,10 +6,11 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-from analyzer import (
-    extract_document_fields,
+from ai_service import (
+    GeminiConfigurationError,
+    GeminiServiceError,
+    extract_document_with_gemini,
     is_gemini_configured,
-    verify_and_score_claim,
 )
 from db import (
     add_audit_log,
@@ -24,11 +25,12 @@ from db import (
     serialize_verification,
     utc_now_iso,
 )
+from verification import verify_and_persist_claim
 
 load_dotenv()
 
 app = Flask(__name__)
-CORS(app)
+CORS(app, resources={r"/api/*": {"origins": "*"}})
 
 init_db()
 
@@ -39,113 +41,25 @@ ALLOWED_MIME_BY_EXT = {
     "jpeg": "image/jpeg",
     "png": "image/png",
 }
+ALLOWED_OFFICER_DECISIONS = {
+    "approved": "Approved",
+    "rejected": "Rejected",
+    "additional documents required": "Additional Documents Required",
+}
 
 
-def _run_verification_pipeline(conn, claim_id: str, actor_role: str = "system") -> None:
-    """Recompute verification_results and risk_analyses for a claim."""
-    claim_row = conn.execute(
-        "SELECT * FROM claims WHERE id = ?;", (claim_id,)
-    ).fetchone()
-    if not claim_row:
-        return
-    claim = serialize_claim(claim_row)
+@app.errorhandler(404)
+def not_found(_err):
+    return jsonify({"error": "Endpoint not found"}), 404
 
-    policy_row = conn.execute(
-        "SELECT * FROM policies WHERE policy_number = ?;",
-        (claim["policy_number"],),
-    ).fetchone()
-    policy = serialize_policy(policy_row)
 
-    doc_rows = conn.execute(
-        "SELECT * FROM claim_documents WHERE claim_id = ? ORDER BY id ASC;",
-        (claim_id,),
-    ).fetchall()
-    documents = [serialize_document(row) for row in doc_rows]
-
-    duplicate_claim_ids: list[str] = []
-    invoice_num = (claim.get("invoice_number") or "").strip()
-    if invoice_num:
-        dup_rows = conn.execute(
-            """
-            SELECT id FROM claims
-            WHERE invoice_number = ? AND id != ?
-            ORDER BY id ASC;
-            """,
-            (invoice_num, claim_id),
-        ).fetchall()
-        duplicate_claim_ids = [row["id"] for row in dup_rows]
-
-    result = verify_and_score_claim(claim, policy, documents, duplicate_claim_ids)
-    now = utc_now_iso()
-
-    conn.execute(
-        """
-        INSERT INTO verification_results (
-            claim_id, policy_match, vehicle_match, policy_validity_check,
-            invoice_amount_match, missing_documents_json,
-            duplicate_invoice_detected, duplicate_claim_ids_json,
-            findings_json, ai_summary, ai_report, verified_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(claim_id) DO UPDATE SET
-            policy_match = excluded.policy_match,
-            vehicle_match = excluded.vehicle_match,
-            policy_validity_check = excluded.policy_validity_check,
-            invoice_amount_match = excluded.invoice_amount_match,
-            missing_documents_json = excluded.missing_documents_json,
-            duplicate_invoice_detected = excluded.duplicate_invoice_detected,
-            duplicate_claim_ids_json = excluded.duplicate_claim_ids_json,
-            findings_json = excluded.findings_json,
-            ai_summary = excluded.ai_summary,
-            ai_report = excluded.ai_report,
-            verified_at = excluded.verified_at;
-        """,
-        (
-            claim_id,
-            1 if result["policy_match"] else 0,
-            None if result["vehicle_match"] is None else (1 if result["vehicle_match"] else 0),
-            result["policy_validity_check"],
-            None
-            if result["invoice_amount_match"] is None
-            else (1 if result["invoice_amount_match"] else 0),
-            json.dumps(result["missing_documents"]),
-            1 if result["duplicate_invoice_detected"] else 0,
-            json.dumps(result["duplicate_claim_ids"]),
-            json.dumps(result["findings"]),
-            result["ai_summary"],
-            result["ai_report"],
-            now,
-        ),
-    )
-
-    conn.execute(
-        """
-        INSERT INTO risk_analyses (
-            claim_id, priority, score, indicators_json, explanation, analyzed_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(claim_id) DO UPDATE SET
-            priority = excluded.priority,
-            score = excluded.score,
-            indicators_json = excluded.indicators_json,
-            explanation = excluded.explanation,
-            analyzed_at = excluded.analyzed_at;
-        """,
-        (
-            claim_id,
-            result["priority"],
-            result["score"],
-            json.dumps(result["indicators"]),
-            result["explanation"],
-            now,
-        ),
-    )
-
-    add_audit_log(
-        conn,
-        claim_id,
-        actor_role,
-        "VERIFICATION_COMPLETED",
-        f"Priority: {result['priority']} (score {result['score']}/100), Policy match: {result['policy_match']}.",
-    )
+def _resolve_actor_role(payload: dict | None = None, default: str = "Insurance Officer") -> str:
+    if payload and isinstance(payload.get("actorRole"), str) and payload["actorRole"].strip():
+        return payload["actorRole"].strip()
+    header_role = request.headers.get("X-Actor-Role", "").strip()
+    if header_role:
+        return header_role
+    return default
 
 
 def _fetch_full_claim_bundle(conn, claim_id: str) -> dict | None:
@@ -294,7 +208,7 @@ def create_policy():
         add_audit_log(
             conn,
             None,
-            "admin",
+            _resolve_actor_role(payload, default="admin"),
             "POLICY_CREATED",
             f"Added policy {policy_number} for {payload['holder_name']}.",
         )
@@ -400,7 +314,6 @@ def create_claim():
         return jsonify({"error": "claim_amount must be a valid number"}), 400
 
     now = utc_now_iso()
-    status = str(payload.get("status") or "submitted").strip()
 
     with get_connection() as conn:
         claim_id = str(payload.get("id") or "").strip() or generate_claim_id(conn)
@@ -417,7 +330,7 @@ def create_claim():
                 insurance_type, vehicle_registration, incident_date,
                 incident_description, claim_amount, status, repair_center,
                 invoice_number, submitted_at, updated_at, officer_comment
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?);
             """,
             (
                 claim_id,
@@ -429,7 +342,6 @@ def create_claim():
                 str(payload["incident_date"]).strip(),
                 str(payload["incident_description"]).strip(),
                 claim_amount,
-                status,
                 str(payload.get("repair_center") or "").strip() or None,
                 str(payload.get("invoice_number") or "").strip() or None,
                 now,
@@ -440,11 +352,13 @@ def create_claim():
         add_audit_log(
             conn,
             claim_id,
-            "claimant",
+            _resolve_actor_role(payload, default="claimant"),
             "CLAIM_SUBMITTED",
             f"Submitted {claim_id} under policy {payload['policy_number']} for ${claim_amount:,.2f}.",
         )
-        _run_verification_pipeline(conn, claim_id, actor_role="system")
+        verify_and_persist_claim(
+            conn, claim_id, actor_role="system", use_gemini_report=False
+        )
         conn.commit()
         bundle = _fetch_full_claim_bundle(conn, claim_id)
 
@@ -460,63 +374,6 @@ def get_claim(claim_id: str):
     return jsonify(bundle)
 
 
-@app.patch("/api/claims/<claim_id>")
-def update_claim(claim_id: str):
-    payload = request.get_json(silent=True) or {}
-    new_status = payload.get("status")
-    officer_comment = payload.get("officer_comment")
-
-    if new_status is None and officer_comment is None:
-        return jsonify({"error": "Provide status or officer_comment to update"}), 400
-
-    with get_connection() as conn:
-        existing = conn.execute(
-            "SELECT * FROM claims WHERE id = ?;", (claim_id,)
-        ).fetchone()
-        if not existing:
-            return jsonify({"error": "Claim not found"}), 404
-
-        status_val = (
-            str(new_status).strip() if new_status is not None else existing["status"]
-        )
-        comment_val = (
-            str(officer_comment).strip()
-            if officer_comment is not None
-            else existing["officer_comment"]
-        )
-
-        conn.execute(
-            """
-            UPDATE claims
-            SET status = ?, officer_comment = ?, updated_at = ?
-            WHERE id = ?;
-            """,
-            (status_val, comment_val, utc_now_iso(), claim_id),
-        )
-
-        if new_status is not None and status_val != existing["status"]:
-            add_audit_log(
-                conn,
-                claim_id,
-                "officer",
-                "STATUS_UPDATED",
-                f"Status changed from '{existing['status']}' to '{status_val}'.",
-            )
-        if officer_comment is not None:
-            add_audit_log(
-                conn,
-                claim_id,
-                "officer",
-                "OFFICER_COMMENT_UPDATED",
-                "Officer updated claim review comment.",
-            )
-
-        conn.commit()
-        bundle = _fetch_full_claim_bundle(conn, claim_id)
-
-    return jsonify(bundle)
-
-
 @app.post("/api/claims/<claim_id>/documents")
 def upload_claim_document(claim_id: str):
     with get_connection() as conn:
@@ -525,11 +382,6 @@ def upload_claim_document(claim_id: str):
         ).fetchone()
         if not existing:
             return jsonify({"error": "Claim not found"}), 404
-
-    file_name = ""
-    file_bytes = b""
-    file_type = ""
-    encoded_data = ""
 
     if "file" in request.files:
         uploaded = request.files["file"]
@@ -546,6 +398,7 @@ def upload_claim_document(claim_id: str):
         file_type = uploaded.mimetype or ALLOWED_MIME_BY_EXT[ext]
         b64 = base64.b64encode(file_bytes).decode("ascii")
         encoded_data = f"data:{file_type};base64,{b64}"
+        raw_text = (request.form.get("raw_text") or "").strip()
     else:
         payload = request.get_json(silent=True) or {}
         file_name = str(payload.get("file_name") or "").strip()
@@ -572,9 +425,9 @@ def upload_claim_document(claim_id: str):
         except Exception:
             return jsonify({"error": "Invalid base64 document payload"}), 400
         encoded_data = raw_b64
+        raw_text = str(payload.get("raw_text") or "").strip()
 
     file_size = len(file_bytes)
-    extraction = extract_document_fields(file_bytes, file_type, file_name)
     now = utc_now_iso()
 
     with get_connection() as conn:
@@ -584,7 +437,7 @@ def upload_claim_document(claim_id: str):
                 claim_id, file_name, file_type, file_size,
                 file_path_or_base64, upload_status, processing_status,
                 raw_text, extracted_json, uploaded_at
-            ) VALUES (?, ?, ?, ?, ?, 'uploaded', ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, 'uploaded', 'pending', ?, NULL, ?);
             """,
             (
                 claim_id,
@@ -592,9 +445,7 @@ def upload_claim_document(claim_id: str):
                 file_type,
                 file_size,
                 encoded_data,
-                extraction["processing_status"],
-                extraction["raw_text"],
-                json.dumps(extraction["extracted_json"]),
+                raw_text or None,
                 now,
             ),
         )
@@ -602,11 +453,10 @@ def upload_claim_document(claim_id: str):
         add_audit_log(
             conn,
             claim_id,
-            "claimant",
+            _resolve_actor_role(default="claimant"),
             "DOCUMENT_UPLOADED",
-            f"Uploaded {file_name} ({file_size} bytes, status: {extraction['processing_status']}).",
+            f"Uploaded {file_name} ({file_size} bytes).",
         )
-        _run_verification_pipeline(conn, claim_id, actor_role="system")
         conn.commit()
         doc_row = conn.execute(
             "SELECT * FROM claim_documents WHERE id = ?;", (doc_id,)
@@ -666,11 +516,10 @@ def update_claim_document(claim_id: str, doc_id: int):
         add_audit_log(
             conn,
             claim_id,
-            "officer",
+            _resolve_actor_role(payload, default="Insurance Officer"),
             "DOCUMENT_FIELDS_EDITED",
-            f"Updated extracted fields for document #{doc_id} ({doc_row['file_name']}).",
+            f"Saved edited extracted fields for document #{doc_id} ({doc_row['file_name']}).",
         )
-        _run_verification_pipeline(conn, claim_id, actor_role="system")
         conn.commit()
 
         updated_doc = conn.execute(
@@ -686,6 +535,249 @@ def update_claim_document(claim_id: str, doc_id: int):
     )
 
 
+@app.post("/api/claims/<claim_id>/extract")
+def extract_claim_document(claim_id: str):
+    payload = request.get_json(silent=True) or {}
+    doc_id = payload.get("document_id") or request.args.get("document_id")
+    override_text = payload.get("raw_text")
+
+    with get_connection() as conn:
+        claim_row = conn.execute(
+            "SELECT id FROM claims WHERE id = ?;", (claim_id,)
+        ).fetchone()
+        if not claim_row:
+            return jsonify({"error": "Claim not found"}), 404
+
+        if doc_id is not None:
+            doc_row = conn.execute(
+                "SELECT * FROM claim_documents WHERE id = ? AND claim_id = ?;",
+                (int(doc_id), claim_id),
+            ).fetchone()
+        else:
+            doc_row = conn.execute(
+                """
+                SELECT * FROM claim_documents
+                WHERE claim_id = ?
+                ORDER BY id DESC
+                LIMIT 1;
+                """,
+                (claim_id,),
+            ).fetchone()
+
+        if doc_row is None and not (override_text and str(override_text).strip()):
+            return (
+                jsonify(
+                    {
+                        "error": "No uploaded document found for this claim. Upload a PDF/JPG/PNG or provide raw_text."
+                    }
+                ),
+                400,
+            )
+
+        file_bytes: bytes | None = None
+        mime_type: str | None = None
+        file_name = ""
+        raw_text_input = str(override_text or "").strip()
+
+        if doc_row is not None:
+            file_name = doc_row["file_name"]
+            mime_type = doc_row["file_type"]
+            raw_b64 = doc_row["file_path_or_base64"] or ""
+            b64_part = raw_b64.split(",", 1)[-1] if "," in raw_b64 else raw_b64
+            if b64_part:
+                try:
+                    file_bytes = base64.b64decode(b64_part)
+                except Exception:
+                    file_bytes = None
+            if not raw_text_input and doc_row["raw_text"]:
+                raw_text_input = doc_row["raw_text"]
+
+        try:
+            extracted = extract_document_with_gemini(
+                file_bytes=file_bytes,
+                mime_type=mime_type,
+                raw_text=raw_text_input,
+                file_name=file_name,
+            )
+        except GeminiConfigurationError as exc:
+            if doc_row is not None:
+                conn.execute(
+                    "UPDATE claim_documents SET processing_status = 'failed' WHERE id = ?;",
+                    (doc_row["id"],),
+                )
+                conn.commit()
+            return jsonify({"error": str(exc)}), 400
+        except GeminiServiceError as exc:
+            if doc_row is not None:
+                conn.execute(
+                    "UPDATE claim_documents SET processing_status = 'failed' WHERE id = ?;",
+                    (doc_row["id"],),
+                )
+                conn.commit()
+            return jsonify({"error": str(exc)}), 502
+
+        if doc_row is not None:
+            conn.execute(
+                """
+                UPDATE claim_documents
+                SET extracted_json = ?, processing_status = 'extracted'
+                WHERE id = ? AND claim_id = ?;
+                """,
+                (json.dumps(extracted), doc_row["id"], claim_id),
+            )
+            add_audit_log(
+                conn,
+                claim_id,
+                _resolve_actor_role(payload, default="system"),
+                "DOCUMENT_EXTRACTED",
+                f"Gemini extracted structured fields from document #{doc_row['id']} ({file_name}).",
+            )
+            conn.commit()
+            updated_doc = conn.execute(
+                "SELECT * FROM claim_documents WHERE id = ?;", (doc_row["id"],)
+            ).fetchone()
+            return jsonify(
+                {
+                    "document": serialize_document(updated_doc),
+                    "extracted": extracted,
+                }
+            )
+
+        add_audit_log(
+            conn,
+            claim_id,
+            _resolve_actor_role(payload, default="system"),
+            "TEXT_EXTRACTED",
+            "Gemini extracted structured fields from submitted text.",
+        )
+        conn.commit()
+        return jsonify({"document": None, "extracted": extracted})
+
+
+@app.post("/api/claims/<claim_id>/verify")
+def verify_claim(claim_id: str):
+    payload = request.get_json(silent=True) or {}
+    actor_role = _resolve_actor_role(payload, default="system")
+
+    with get_connection() as conn:
+        result = verify_and_persist_claim(
+            conn,
+            claim_id,
+            actor_role=actor_role,
+            use_gemini_report=True,
+        )
+        if result is None:
+            return jsonify({"error": "Claim not found"}), 404
+        conn.commit()
+        bundle = _fetch_full_claim_bundle(conn, claim_id)
+
+    return jsonify(bundle)
+
+
+@app.get("/api/claims/<claim_id>/risk")
+def get_claim_risk(claim_id: str):
+    with get_connection() as conn:
+        claim_row = conn.execute(
+            "SELECT id FROM claims WHERE id = ?;", (claim_id,)
+        ).fetchone()
+        if not claim_row:
+            return jsonify({"error": "Claim not found"}), 404
+        risk_row = conn.execute(
+            "SELECT * FROM risk_analyses WHERE claim_id = ?;", (claim_id,)
+        ).fetchone()
+        if not risk_row:
+            return (
+                jsonify(
+                    {
+                        "error": "Risk analysis has not been run for this claim yet. Call POST /api/claims/<id>/verify first."
+                    }
+                ),
+                404,
+            )
+    return jsonify({"risk": serialize_risk(risk_row)})
+
+
+def _handle_officer_decision(claim_id: str):
+    payload = request.get_json(silent=True) or {}
+    raw_decision = payload.get("decision") or payload.get("status")
+    comment = payload.get("comment")
+    if comment is None:
+        comment = payload.get("officer_comment")
+
+    if not raw_decision or not str(raw_decision).strip():
+        return (
+            jsonify(
+                {
+                    "error": "Decision/status is required (Approved, Rejected, Additional Documents Required)."
+                }
+            ),
+            400,
+        )
+
+    normalized_key = str(raw_decision).strip().lower()
+    if normalized_key not in ALLOWED_OFFICER_DECISIONS:
+        return (
+            jsonify(
+                {
+                    "error": "Invalid decision. Must be one of: Approved, Rejected, Additional Documents Required."
+                }
+            ),
+            400,
+        )
+
+    if not comment or not str(comment).strip():
+        return (
+            jsonify(
+                {
+                    "error": "A mandatory officer comment is required to record a review decision."
+                }
+            ),
+            400,
+        )
+
+    decision_label = ALLOWED_OFFICER_DECISIONS[normalized_key]
+    comment_text = str(comment).strip()
+    actor_role = _resolve_actor_role(payload, default="Insurance Officer")
+    now = utc_now_iso()
+
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT * FROM claims WHERE id = ?;", (claim_id,)
+        ).fetchone()
+        if not existing:
+            return jsonify({"error": "Claim not found"}), 404
+
+        conn.execute(
+            """
+            UPDATE claims
+            SET status = ?, officer_comment = ?, updated_at = ?
+            WHERE id = ?;
+            """,
+            (decision_label, comment_text, now, claim_id),
+        )
+        add_audit_log(
+            conn,
+            claim_id,
+            actor_role,
+            "OFFICER_DECISION_RECORDED",
+            f"Decision: '{decision_label}' (previous status: '{existing['status']}'). Comment: {comment_text}",
+        )
+        conn.commit()
+        bundle = _fetch_full_claim_bundle(conn, claim_id)
+
+    return jsonify(bundle)
+
+
+@app.post("/api/claims/<claim_id>/review")
+def review_claim(claim_id: str):
+    return _handle_officer_decision(claim_id)
+
+
+@app.patch("/api/claims/<claim_id>/status")
+def update_claim_status(claim_id: str):
+    return _handle_officer_decision(claim_id)
+
+
 @app.get("/api/dashboard/stats")
 def dashboard_stats():
     with get_connection() as conn:
@@ -694,8 +786,8 @@ def dashboard_stats():
             SELECT
                 COUNT(*) AS total_claims,
                 COALESCE(SUM(claim_amount), 0) AS total_claimed_amount,
-                COALESCE(SUM(CASE WHEN status IN ('approved', 'verified') THEN 1 ELSE 0 END), 0) AS approved_or_verified_count,
-                COALESCE(SUM(CASE WHEN status IN ('flagged', 'rejected') THEN 1 ELSE 0 END), 0) AS flagged_or_rejected_count
+                COALESCE(SUM(CASE WHEN LOWER(status) IN ('approved', 'verified') THEN 1 ELSE 0 END), 0) AS approved_or_verified_count,
+                COALESCE(SUM(CASE WHEN LOWER(status) IN ('flagged', 'rejected') THEN 1 ELSE 0 END), 0) AS flagged_or_rejected_count
             FROM claims;
             """
         ).fetchone()
@@ -803,6 +895,117 @@ def get_reports():
                 for r in claims_by_type
             ],
             "verification_reports": [dict(r) for r in verification_reports],
+        }
+    )
+
+
+@app.get("/api/analytics")
+def get_analytics():
+    with get_connection() as conn:
+        summary_row = conn.execute(
+            """
+            SELECT
+                COUNT(c.id) AS total_claims,
+                COUNT(r.score) AS analyzed_claims,
+                COALESCE(AVG(r.score), 0) AS average_risk_score,
+                COALESCE(SUM(c.claim_amount), 0) AS total_claimed_amount,
+                COALESCE(SUM(CASE WHEN LOWER(c.status) = 'flagged' OR r.priority IN ('High', 'Critical') THEN c.claim_amount ELSE 0 END), 0) AS high_risk_exposure,
+                COALESCE(SUM(CASE WHEN LOWER(c.status) = 'flagged' OR r.priority IN ('High', 'Critical') THEN 1 ELSE 0 END), 0) AS flagged_count,
+                COALESCE(SUM(CASE WHEN LOWER(c.status) IN ('verified', 'approved') THEN 1 ELSE 0 END), 0) AS cleared_count
+            FROM claims c
+            LEFT JOIN risk_analyses r ON r.claim_id = c.id;
+            """
+        ).fetchone()
+
+        status_rows = conn.execute(
+            """
+            SELECT status, COUNT(*) AS count, COALESCE(SUM(claim_amount), 0) AS amount
+            FROM claims
+            GROUP BY status
+            ORDER BY count DESC;
+            """
+        ).fetchall()
+
+        risk_rows = conn.execute(
+            """
+            SELECT COALESCE(r.priority, 'Unanalyzed') AS risk_level,
+                   COUNT(*) AS count,
+                   COALESCE(SUM(c.claim_amount), 0) AS amount
+            FROM claims c
+            LEFT JOIN risk_analyses r ON r.claim_id = c.id
+            GROUP BY COALESCE(r.priority, 'Unanalyzed');
+            """
+        ).fetchall()
+
+        type_rows = conn.execute(
+            """
+            SELECT c.insurance_type AS claim_type,
+                   COUNT(*) AS count,
+                   COALESCE(SUM(c.claim_amount), 0) AS amount,
+                   COALESCE(AVG(r.score), 0) AS avg_risk
+            FROM claims c
+            LEFT JOIN risk_analyses r ON r.claim_id = c.id
+            GROUP BY c.insurance_type
+            ORDER BY count DESC;
+            """
+        ).fetchall()
+
+        timeline_rows = conn.execute(
+            """
+            SELECT substr(c.submitted_at, 1, 10) AS date,
+                   COUNT(*) AS claims,
+                   COALESCE(AVG(r.score), 0) AS avg_risk,
+                   COALESCE(SUM(c.claim_amount), 0) AS total_amount
+            FROM claims c
+            LEFT JOIN risk_analyses r ON r.claim_id = c.id
+            GROUP BY substr(c.submitted_at, 1, 10)
+            ORDER BY date ASC
+            LIMIT 30;
+            """
+        ).fetchall()
+
+        top_risk_rows = conn.execute(
+            """
+            SELECT c.*, r.priority AS risk_level, r.score AS risk_score
+            FROM claims c
+            INNER JOIN risk_analyses r ON r.claim_id = c.id
+            ORDER BY r.score DESC, c.claim_amount DESC
+            LIMIT 5;
+            """
+        ).fetchall()
+
+    return jsonify(
+        {
+            "summary": {
+                "total_claims": summary_row["total_claims"],
+                "analyzed_claims": summary_row["analyzed_claims"],
+                "average_risk_score": round(float(summary_row["average_risk_score"]), 1),
+                "total_claimed_amount": round(float(summary_row["total_claimed_amount"]), 2),
+                "high_risk_exposure": round(float(summary_row["high_risk_exposure"]), 2),
+                "flagged_count": summary_row["flagged_count"],
+                "cleared_count": summary_row["cleared_count"],
+            },
+            "status_breakdown": [dict(r) for r in status_rows],
+            "risk_distribution": [dict(r) for r in risk_rows],
+            "claims_by_type": [
+                {
+                    "claim_type": r["claim_type"],
+                    "count": r["count"],
+                    "amount": round(float(r["amount"]), 2),
+                    "avg_risk": round(float(r["avg_risk"]), 1),
+                }
+                for r in type_rows
+            ],
+            "timeline": [
+                {
+                    "date": r["date"],
+                    "claims": r["claims"],
+                    "avg_risk": round(float(r["avg_risk"]), 1),
+                    "total_amount": round(float(r["total_amount"]), 2),
+                }
+                for r in timeline_rows
+            ],
+            "top_risk_claims": [dict(r) for r in top_risk_rows],
         }
     )
 
