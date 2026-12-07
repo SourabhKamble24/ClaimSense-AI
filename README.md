@@ -4,14 +4,6 @@
 
 ### Intelligent Insurance Claim Verification & Explainable Risk Analysis System
 
-[![React](https://img.shields.io/badge/React-19-0F172A?style=for-the-badge&logo=react&logoColor=61DAFB)](https://react.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-0F172A?style=for-the-badge&logo=typescript&logoColor=3178C6)](https://www.typescriptlang.org/)
-[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-0F172A?style=for-the-badge&logo=tailwindcss&logoColor=06B6D4)](https://tailwindcss.com/)
-[![Python](https://img.shields.io/badge/Python-3.10+-0F172A?style=for-the-badge&logo=python&logoColor=3776AB)](https://www.python.org/)
-[![Flask](https://img.shields.io/badge/Flask-3-0F172A?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
-[![SQLite](https://img.shields.io/badge/SQLite-Built--in-0D9488?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Gemini AI](https://img.shields.io/badge/Google_Gemini-AI_Extraction-0D9488?style=for-the-badge&logo=googlegemini&logoColor=white)](https://ai.google.dev/)
-
 A full-stack InsurTech platform that automates **document data extraction**, runs **deterministic policy & duplicate-invoice verification**, and produces **explainable risk scores** to help insurance officers review claims faster and more accurately.
 
 [Features](#-features) • [Workflow](#-how-it-works) • [Quick Start](#-quick-start) • [API Reference](#-rest-api-reference) • [Project Structure](#-project-structure)
