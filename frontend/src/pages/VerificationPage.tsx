@@ -6,6 +6,7 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
+import { ClaimCopilotPanel } from '../components/ClaimCopilotPanel';
 import { ClaimStatusBadge, RiskPriorityBadge } from '../components/ui/Badges';
 import { EmptyState } from '../components/ui/EmptyState';
 import { DetailSkeleton } from '../components/ui/Skeleton';
@@ -318,6 +319,12 @@ export function VerificationPage({
               </p>
             )}
           </div>
+          {/* AI Officer Copilot */}
+          <ClaimCopilotPanel
+            key={activeClaimId}
+            claimId={activeClaimId}
+            actorRole={actorRole}
+          />
         </>
       )}
     </div>

@@ -40,6 +40,10 @@ def _get_client() -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+def _get_model_name() -> str:
+    return os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+
+
 def _strip_json_fence(raw_text: str) -> str:
     text = raw_text.strip()
     if text.startswith("```"):
@@ -107,7 +111,7 @@ Return a JSON object with these exact keys:
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=_get_model_name(),
             contents=contents,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -186,7 +190,7 @@ Risk Assessment: {json.dumps(risk_assessment, default=str)}
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=_get_model_name(),
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -202,4 +206,64 @@ Risk Assessment: {json.dumps(risk_assessment, default=str)}
     except Exception as exc:
         raise GeminiServiceError(
             f"Gemini report generation failed: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def ask_claim_copilot_with_gemini(
+    claim_bundle: dict[str, Any], question: str
+) -> str:
+    """Answer an officer's question or draft a communication using strictly the claim record."""
+    client = _get_client()
+
+    safe_docs = [
+        {
+            "id": d.get("id"),
+            "file_name": d.get("file_name"),
+            "file_type": d.get("file_type"),
+            "processing_status": d.get("processing_status"),
+            "extracted": d.get("extracted"),
+        }
+        for d in (claim_bundle.get("documents") or [])
+    ]
+
+    context_payload = {
+        "claim": claim_bundle.get("claim"),
+        "policy": claim_bundle.get("policy"),
+        "documents": safe_docs,
+        "verification": claim_bundle.get("verification"),
+        "risk": claim_bundle.get("risk"),
+    }
+
+    prompt = f"""
+You are ClaimSense AI Copilot, an assistant for Insurance Officers.
+Answer the user's request based ONLY on the factual claim bundle below.
+
+RULES:
+- Be concise, accurate, and neutral.
+- Cite exact field values, rule codes, or findings from the record when relevant.
+- Never label any discrepancy as confirmed fraud, and never auto-approve or auto-reject the claim.
+- If the request asks to draft an email (e.g., to the customer or repair center), write a polite, clear, ready-to-send email with a Subject line.
+- If a fact is not in the claim bundle, state clearly that it is not recorded.
+
+Officer Request: {question.strip()}
+
+Claim Bundle:
+{json.dumps(context_payload, default=str)}
+""".strip()
+
+    try:
+        response = client.models.generate_content(
+            model=_get_model_name(),
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.2),
+        )
+        answer = (response.text or "").strip()
+        if not answer:
+            raise GeminiServiceError("Gemini returned an empty copilot response.")
+        return answer
+    except GeminiConfigurationError:
+        raise
+    except Exception as exc:
+        raise GeminiServiceError(
+            f"Gemini copilot failed: {type(exc).__name__}: {exc}"
         ) from exc

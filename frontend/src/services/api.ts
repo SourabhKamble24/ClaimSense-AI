@@ -181,6 +181,21 @@ export const api = {
     );
   },
 
+  askClaimCopilot(
+    claimId: string,
+    question: string,
+    actorRole: ActorRole,
+  ): Promise<{ claim_id: string; answer: string }> {
+    return request<{ claim_id: string; answer: string }>(
+      `/api/claims/${encodeURIComponent(claimId)}/copilot`,
+      {
+        method: 'POST',
+        actorRole,
+        body: JSON.stringify({ question, actorRole }),
+      },
+    );
+  },
+
   reviewClaim(
     claimId: string,
     payload: {

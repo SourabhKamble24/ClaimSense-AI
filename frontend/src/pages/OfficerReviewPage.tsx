@@ -11,6 +11,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { ClaimCopilotPanel } from '../components/ClaimCopilotPanel';
 import { ClaimStatusBadge, RiskPriorityBadge } from '../components/ui/Badges';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { EmptyState } from '../components/ui/EmptyState';
@@ -470,6 +471,13 @@ export function OfficerReviewPage({
                       </button>
                     </div>
                   </div>
+
+                  {/* AI Officer Copilot */}
+                  <ClaimCopilotPanel
+                    key={drawerClaimId}
+                    claimId={drawerClaimId}
+                    actorRole={actorRole}
+                  />
 
                   {/* Audit History */}
                   <div className="rounded-2xl border border-slate-200 bg-white p-4">

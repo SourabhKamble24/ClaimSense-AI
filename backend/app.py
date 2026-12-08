@@ -9,6 +9,7 @@ from flask_cors import CORS
 from ai_service import (
     GeminiConfigurationError,
     GeminiServiceError,
+    ask_claim_copilot_with_gemini,
     extract_document_with_gemini,
     is_gemini_configured,
 )
@@ -695,6 +696,38 @@ def get_claim_risk(claim_id: str):
                 404,
             )
     return jsonify({"risk": serialize_risk(risk_row)})
+
+
+@app.post("/api/claims/<claim_id>/copilot")
+def claim_copilot(claim_id: str):
+    payload = request.get_json(silent=True) or {}
+    question = str(payload.get("question") or "").strip()
+    if not question:
+        return jsonify({"error": "A non-empty question is required."}), 400
+
+    actor_role = _resolve_actor_role(payload, default="Insurance Officer")
+    with get_connection() as conn:
+        bundle = _fetch_full_claim_bundle(conn, claim_id)
+        if bundle is None:
+            return jsonify({"error": "Claim not found"}), 404
+
+        try:
+            answer = ask_claim_copilot_with_gemini(bundle, question)
+        except GeminiConfigurationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except GeminiServiceError as exc:
+            return jsonify({"error": str(exc)}), 502
+
+        add_audit_log(
+            conn,
+            claim_id,
+            actor_role,
+            "COPILOT_QUERY",
+            f"Copilot prompt: {question[:120]}",
+        )
+        conn.commit()
+
+    return jsonify({"claim_id": claim_id, "answer": answer})
 
 
 def _handle_officer_decision(claim_id: str):
