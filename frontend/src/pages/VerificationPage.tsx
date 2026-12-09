@@ -7,6 +7,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ClaimCopilotPanel } from '../components/ClaimCopilotPanel';
+import { PayoutEstimatorCard } from '../components/PayoutEstimatorCard';
 import { ClaimStatusBadge, RiskPriorityBadge } from '../components/ui/Badges';
 import { EmptyState } from '../components/ui/EmptyState';
 import { DetailSkeleton } from '../components/ui/Skeleton';
@@ -319,6 +320,12 @@ export function VerificationPage({
               </p>
             )}
           </div>
+          {/* Payout & Deductible Estimator */}
+          <PayoutEstimatorCard
+            claimAmount={activeBundle.claim.claim_amount}
+            coverageLimit={activeBundle.policy?.coverage_limit}
+          />
+
           {/* AI Officer Copilot */}
           <ClaimCopilotPanel
             key={activeClaimId}

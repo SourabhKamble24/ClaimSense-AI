@@ -267,3 +267,92 @@ Claim Bundle:
         raise GeminiServiceError(
             f"Gemini copilot failed: {type(exc).__name__}: {exc}"
         ) from exc
+
+
+def inspect_damage_photo_with_gemini(
+    file_bytes: bytes,
+    mime_type: str,
+    incident_description: str,
+    vehicle_registration: str | None = None,
+    file_name: str = "",
+) -> dict[str, Any]:
+    """Inspect a claim damage photo using Gemini Vision and compare with incident description."""
+    client = _get_client()
+
+    prompt = f"""
+You are a visual insurance claim damage inspector.
+Inspect the attached image{' (' + file_name + ')' if file_name else ''} and compare it objectively with the claimant's incident description.
+
+Claimant Incident Description: {incident_description}
+Claimant Vehicle Registration: {vehicle_registration or 'Not specified'}
+
+Return a strict JSON object with:
+{{
+  "visibleDamage": <concise 1-2 sentence description of what damage is visibly present in the photo>,
+  "affectedParts": <array of short strings naming damaged parts, e.g. ["rear bumper", "taillight"]>,
+  "severity": <"Minor" | "Moderate" | "Severe" | "Unclear">,
+  "matchesDescription": <true if photo is consistent with the incident description, false if inconsistent, null if unclear>,
+  "consistencyNote": <1-2 sentence neutral observation explaining why it matches or needs officer review>
+}}
+
+Never accuse the claimant of fraud; keep observations strictly factual and neutral.
+""".strip()
+
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "visibleDamage": types.Schema(type=types.Type.STRING),
+            "affectedParts": types.Schema(
+                type=types.Type.ARRAY,
+                items=types.Schema(type=types.Type.STRING),
+            ),
+            "severity": types.Schema(type=types.Type.STRING),
+            "matchesDescription": types.Schema(
+                type=types.Type.BOOLEAN, nullable=True
+            ),
+            "consistencyNote": types.Schema(type=types.Type.STRING),
+        },
+        required=[
+            "visibleDamage",
+            "affectedParts",
+            "severity",
+            "matchesDescription",
+            "consistencyNote",
+        ],
+    )
+
+    try:
+        response = client.models.generate_content(
+            model=_get_model_name(),
+            contents=[
+                types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=0.1,
+            ),
+        )
+        parsed = json.loads(_strip_json_fence(response.text or ""))
+        severity = str(parsed.get("severity") or "Unclear").strip()
+        if severity not in {"Minor", "Moderate", "Severe", "Unclear"}:
+            severity = "Unclear"
+        parts = [
+            str(p).strip()
+            for p in (parsed.get("affectedParts") or [])
+            if str(p).strip()
+        ]
+        return {
+            "visibleDamage": str(parsed.get("visibleDamage") or "").strip(),
+            "affectedParts": parts,
+            "severity": severity,
+            "matchesDescription": parsed.get("matchesDescription"),
+            "consistencyNote": str(parsed.get("consistencyNote") or "").strip(),
+        }
+    except GeminiConfigurationError:
+        raise
+    except Exception as exc:
+        raise GeminiServiceError(
+            f"Gemini photo inspection failed: {type(exc).__name__}: {exc}"
+        ) from exc

@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ClaimCopilotPanel } from '../components/ClaimCopilotPanel';
+import { PayoutEstimatorCard } from '../components/PayoutEstimatorCard';
 import { ClaimStatusBadge, RiskPriorityBadge } from '../components/ui/Badges';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { EmptyState } from '../components/ui/EmptyState';
@@ -425,6 +426,12 @@ export function OfficerReviewPage({
                       ))}
                     </div>
                   </div>
+
+                  {/* Payout & Deductible Estimator */}
+                  <PayoutEstimatorCard
+                    claimAmount={bundle.claim.claim_amount}
+                    coverageLimit={bundle.policy?.coverage_limit}
+                  />
 
                   {/* Decision Controls */}
                   <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">

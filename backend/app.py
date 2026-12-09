@@ -11,6 +11,7 @@ from ai_service import (
     GeminiServiceError,
     ask_claim_copilot_with_gemini,
     extract_document_with_gemini,
+    inspect_damage_photo_with_gemini,
     is_gemini_configured,
 )
 from db import (
@@ -728,6 +729,117 @@ def claim_copilot(claim_id: str):
         conn.commit()
 
     return jsonify({"claim_id": claim_id, "answer": answer})
+
+
+@app.post("/api/claims/<claim_id>/inspect-photo")
+def inspect_claim_photo(claim_id: str):
+    payload = request.get_json(silent=True) or {}
+    doc_id = payload.get("document_id") or request.args.get("document_id")
+    actor_role = _resolve_actor_role(payload, default="Insurance Officer")
+
+    with get_connection() as conn:
+        claim_row = conn.execute(
+            "SELECT * FROM claims WHERE id = ?;", (claim_id,)
+        ).fetchone()
+        if not claim_row:
+            return jsonify({"error": "Claim not found"}), 404
+        claim = serialize_claim(claim_row)
+
+        if doc_id is not None:
+            doc_row = conn.execute(
+                "SELECT * FROM claim_documents WHERE id = ? AND claim_id = ?;",
+                (int(doc_id), claim_id),
+            ).fetchone()
+        else:
+            doc_row = conn.execute(
+                """
+                SELECT * FROM claim_documents
+                WHERE claim_id = ? AND file_type LIKE 'image/%'
+                ORDER BY id DESC
+                LIMIT 1;
+                """,
+                (claim_id,),
+            ).fetchone()
+
+        if doc_row is None:
+            return (
+                jsonify(
+                    {
+                        "error": "No uploaded image document (JPG/PNG) found for this claim."
+                    }
+                ),
+                404,
+            )
+
+        if not str(doc_row["file_type"] or "").startswith("image/"):
+            return (
+                jsonify(
+                    {
+                        "error": "Damage photo inspection requires an image file (JPG or PNG)."
+                    }
+                ),
+                400,
+            )
+
+        raw_b64 = doc_row["file_path_or_base64"] or ""
+        b64_part = raw_b64.split(",", 1)[-1] if "," in raw_b64 else raw_b64
+        try:
+            file_bytes = base64.b64decode(b64_part)
+        except Exception:
+            return jsonify({"error": "Stored image data could not be decoded."}), 400
+
+        try:
+            inspection = inspect_damage_photo_with_gemini(
+                file_bytes=file_bytes,
+                mime_type=doc_row["file_type"],
+                incident_description=claim["incident_description"],
+                vehicle_registration=claim.get("vehicle_registration"),
+                file_name=doc_row["file_name"],
+            )
+        except GeminiConfigurationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except GeminiServiceError as exc:
+            return jsonify({"error": str(exc)}), 502
+
+        try:
+            existing_extracted = (
+                json.loads(doc_row["extracted_json"])
+                if doc_row["extracted_json"]
+                else {}
+            )
+        except (TypeError, json.JSONDecodeError):
+            existing_extracted = {}
+        if not isinstance(existing_extracted, dict):
+            existing_extracted = {}
+
+        existing_extracted["damageInspection"] = inspection
+
+        conn.execute(
+            """
+            UPDATE claim_documents
+            SET extracted_json = ?, processing_status = 'inspected'
+            WHERE id = ? AND claim_id = ?;
+            """,
+            (json.dumps(existing_extracted), doc_row["id"], claim_id),
+        )
+        add_audit_log(
+            conn,
+            claim_id,
+            actor_role,
+            "DAMAGE_PHOTO_INSPECTED",
+            f"Inspected {doc_row['file_name']}: severity={inspection['severity']}, matches={inspection['matchesDescription']}.",
+        )
+        conn.commit()
+        updated_doc = conn.execute(
+            "SELECT * FROM claim_documents WHERE id = ?;", (doc_row["id"],)
+        ).fetchone()
+
+    return jsonify(
+        {
+            "document": serialize_document(updated_doc),
+            "inspection": inspection,
+        }
+    )
 
 
 def _handle_officer_decision(claim_id: str):

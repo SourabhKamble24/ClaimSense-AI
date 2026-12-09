@@ -64,6 +64,14 @@ export interface CreateClaimPayload {
   actorRole?: ActorRole;
 }
 
+export interface DamageInspection {
+  visibleDamage: string;
+  affectedParts: string[];
+  severity: 'Minor' | 'Moderate' | 'Severe' | 'Unclear' | string;
+  matchesDescription: boolean | null;
+  consistencyNote: string;
+}
+
 export interface ExtractedFields {
   policyNumber?: string | null;
   customerName?: string | null;
@@ -74,6 +82,7 @@ export interface ExtractedFields {
   policyValidFrom?: string | null;
   policyValidTo?: string | null;
   repairCenter?: string | null;
+  damageInspection?: DamageInspection;
   [key: string]: unknown;
 }
 

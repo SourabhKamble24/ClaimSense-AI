@@ -6,6 +6,7 @@ import type {
   ClaimDocument,
   CreateClaimPayload,
   CreatePolicyPayload,
+  DamageInspection,
   DashboardStats,
   ExtractedFields,
   HealthResponse,
@@ -192,6 +193,21 @@ export const api = {
         method: 'POST',
         actorRole,
         body: JSON.stringify({ question, actorRole }),
+      },
+    );
+  },
+
+  inspectDamagePhoto(
+    claimId: string,
+    documentId: number,
+    actorRole: ActorRole,
+  ): Promise<{ document: ClaimDocument; inspection: DamageInspection }> {
+    return request<{ document: ClaimDocument; inspection: DamageInspection }>(
+      `/api/claims/${encodeURIComponent(claimId)}/inspect-photo`,
+      {
+        method: 'POST',
+        actorRole,
+        body: JSON.stringify({ document_id: documentId, actorRole }),
       },
     );
   },
